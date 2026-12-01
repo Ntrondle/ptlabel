@@ -2,6 +2,11 @@
 
 All notable changes to PTLabel are documented in this file.
 
+## [2.5.3] - 2026-12-01
+
+### Rich Text Formatting
+- **Inline italic & underline inside Text blocks:** Highlight any part of a Text block (including `{Column}` spreadsheet placeholders) and click **I** or **U** — or press `⌘I` / `⌘U` (`Ctrl+I` / `Ctrl+U` on Windows) — to mix bold, italic, and underline independently within the same text block. Styled spans preview live in the text area, stay synced while editing or spellchecking, work with automatic wrapping and rotation, and save cleanly in `.ptlabel` files.
+
 ## [2.5.2] - 2026-12-01
 
 ### Rich Text Formatting
