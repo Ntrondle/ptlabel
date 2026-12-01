@@ -54,6 +54,16 @@ pub struct UiConfig {
     pub preview_update_modal: bool,
     pub update_modal_width: f32,
     pub changelog_font_size: f32,
+
+    // Preview block selection & drag-to-reorder
+    pub preview_sel_stroke: f32,
+    pub preview_sel_fill_alpha: u8,
+    pub preview_hover_alpha: u8,
+    pub preview_drop_bar_width: f32,
+    pub card_sel_stroke: f32,
+    pub card_sel_fill_alpha: u8,
+    pub click_flash_ms: u32,
+    pub keep_card_highlight: bool,
 }
 
 impl Default for UiConfig {
@@ -83,6 +93,14 @@ impl Default for UiConfig {
             preview_update_modal: false,
             update_modal_width: 560.0,
             changelog_font_size: 14.5,
+            preview_sel_stroke: 2.0,
+            preview_sel_fill_alpha: 26,
+            preview_hover_alpha: 135,
+            preview_drop_bar_width: 2.5,
+            card_sel_stroke: 1.75,
+            card_sel_fill_alpha: 20,
+            click_flash_ms: 750,
+            keep_card_highlight: false,
         }
     }
 }
@@ -392,6 +410,34 @@ impl DevUi {
                         }
                         ui.end_row();
                     });
+
+                    ui.separator();
+                    ui.label(RichText::new("Preview Selection & Drag").strong());
+                    egui::Grid::new("dev_pvsel").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        let c = &mut self.cfg;
+                        ui.label("Preview border");
+                        ui.add(DragValue::new(&mut c.preview_sel_stroke).range(0.5..=5.0).speed(0.1).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Preview fill alpha");
+                        ui.add(DragValue::new(&mut c.preview_sel_fill_alpha).range(0..=120).speed(1));
+                        ui.end_row();
+                        ui.label("Preview hover alpha");
+                        ui.add(DragValue::new(&mut c.preview_hover_alpha).range(0..=255).speed(1));
+                        ui.end_row();
+                        ui.label("Drop bar width");
+                        ui.add(DragValue::new(&mut c.preview_drop_bar_width).range(1.0..=6.0).speed(0.1).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Card border");
+                        ui.add(DragValue::new(&mut c.card_sel_stroke).range(0.5..=5.0).speed(0.1).suffix(" px"));
+                        ui.end_row();
+                        ui.label("Card tint alpha");
+                        ui.add(DragValue::new(&mut c.card_sel_fill_alpha).range(0..=100).speed(1));
+                        ui.end_row();
+                        ui.label("Click flash");
+                        ui.add(DragValue::new(&mut c.click_flash_ms).range(150..=2000).speed(10).suffix(" ms"));
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut self.cfg.keep_card_highlight, "Keep selected card highlighted");
                 });
             });
         self.open = open;

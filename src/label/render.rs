@@ -90,6 +90,23 @@ impl Canvas {
             }
         }
     }
+
+    /// Tight bounding box `(x, y, w, h)` of non-zero pixels, or `None` if blank (e.g. a spacer).
+    pub fn ink_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let (mut min_x, mut min_y) = (self.w, self.h);
+        let (mut max_x, mut max_y) = (0usize, 0usize);
+        for y in 0..self.h {
+            let row = &self.px[y * self.w..(y + 1) * self.w];
+            if let Some(first) = row.iter().position(|&a| a > 0) {
+                let last = row.iter().rposition(|&a| a > 0).unwrap();
+                min_x = min_x.min(first);
+                max_x = max_x.max(last);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    }
 }
 
 pub struct Rendered {
@@ -99,10 +116,22 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRect {
+    /// Index into [`Label::blocks`].
+    pub block: usize,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
 pub struct RenderedCanvas {
     pub canvas: Canvas,
     pub overflow: bool,
     pub warnings: Vec<String>,
+    /// Final bounding box of each rendered block in canvas pixel coordinates, left to right.
+    pub block_rects: Vec<BlockRect>,
 }
 
 pub struct Renderer {
@@ -198,6 +227,7 @@ impl Renderer {
         let gap = mm_px(label.gap_mm, s);
 
         struct Part {
+            block: usize,
             canvas: Canvas,
             /// Set for auto-sized Text/Sequence blocks that can shrink to fit a fixed label length.
             auto_text: Option<(TextBlock, String)>,
@@ -205,7 +235,7 @@ impl Renderer {
 
         let mut parts: Vec<Part> = Vec::new();
         let mut seq_idx = 0usize;
-        for b in &label.blocks {
+        for (block_idx, b) in label.blocks.iter().enumerate() {
             let (r, auto_text) = match b {
                 Block::Text(t) => {
                     let text = expand(&t.text, vars);
@@ -231,7 +261,7 @@ impl Renderer {
                 Block::Spacer { mm } => (Ok(Canvas::new(mm_px(*mm, s), inner_h)), None),
             };
             match r {
-                Ok(c) if c.w > 0 => parts.push(Part { canvas: c, auto_text }),
+                Ok(c) if c.w > 0 => parts.push(Part { block: block_idx, canvas: c, auto_text }),
                 Ok(_) => {}
                 Err(e) => warnings.push(format!("{}: {e}", b.kind_name())),
             }
@@ -299,8 +329,12 @@ impl Renderer {
                 Align::Right => slack,
             };
         let mut x = x0;
+        let y0 = frame_t + pad_v;
+        let mut block_rects = Vec::with_capacity(parts.len());
         for p in &parts {
-            canvas.blit(&p.canvas, x, frame_t + pad_v);
+            canvas.blit(&p.canvas, x, y0);
+            let (bx, by, bw, bh) = p.canvas.ink_bounds().unwrap_or((0, 0, p.canvas.w, p.canvas.h));
+            block_rects.push(BlockRect { block: p.block, x: x + bx, y: y0 + by, w: bw, h: bh });
             x += p.canvas.w + gap;
         }
         if label.frame {
@@ -315,7 +349,7 @@ impl Renderer {
                 *p = 255 - *p;
             }
         }
-        RenderedCanvas { canvas, overflow, warnings }
+        RenderedCanvas { canvas, overflow, warnings, block_rects }
     }
 
     fn font_metrics(&mut self, font: &str, bold: bool, italic: bool) -> (f32, f32) {
@@ -1347,5 +1381,52 @@ mod tests {
             r.render(&both, &tape, &vb, &o).bitmap,
             r.render(&expected_both, &tape, &Vars::default(), &o).bitmap
         );
+    }
+
+    #[test]
+    fn block_rects_track_visible_blocks_and_alignment() {
+        use crate::label::SequenceBlock;
+        let mut r = Renderer::new();
+        let tape = Tape::tze(18).unwrap();
+        let opts = PageOpts::default();
+        let seq = SequenceBlock { prefix: "A-".into(), start: 1, digits: 2, ..Default::default() };
+        let label = Label {
+            blocks: vec![
+                Block::Text(TextBlock { text: "Hi {seq}".into(), size_pt: Some(10.0), ..Default::default() }),
+                Block::Sequence(seq), // embedded in Text -> hidden
+                Block::Spacer { mm: 3.0 },
+                Block::Qr(QrBlock { data: "https://example.com".into(), ..Default::default() }),
+            ],
+            fixed_length: true,
+            length_mm: 150.0,
+            align: Align::Left,
+            frame: true,
+            ..Default::default()
+        };
+        let v = Vars { seqs: vec!["A-01".into()], ..Default::default() };
+        let left = r.render_canvas(&label, &tape, &v, &opts, SS);
+        assert_eq!(
+            left.block_rects.iter().map(|b| b.block).collect::<Vec<_>>(),
+            vec![0, 2, 3],
+            "hidden sequence block should be omitted while preserving original indices"
+        );
+        for pair in left.block_rects.windows(2) {
+            assert!(pair[0].x + pair[0].w < pair[1].x, "blocks should be ordered left to right with gap");
+        }
+        assert!(left.block_rects[0].y > 0, "framed label offsets y inside border");
+
+        let mut right_label = label.clone();
+        right_label.align = Align::Right;
+        let right = r.render_canvas(&right_label, &tape, &v, &opts, SS);
+        assert!(right.block_rects[0].x > left.block_rects[0].x, "right alignment shifts block rects right");
+
+        // Data Matrix hit rect must match the square symbol tightly (excluding left/right quiet zones).
+        let dm_label = Label {
+            blocks: vec![Block::DataMatrix(DataMatrixBlock { data: "PTL-0001".into(), shape: DmShape::Square })],
+            ..Default::default()
+        };
+        let dm = r.render_canvas(&dm_label, &tape, &Vars::default(), &opts, SS);
+        assert_eq!(dm.block_rects.len(), 1);
+        assert_eq!(dm.block_rects[0].w, dm.block_rects[0].h, "square Data Matrix rect should be exact square");
     }
 }

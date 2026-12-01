@@ -172,11 +172,29 @@ fn count_text(total: Option<u32>) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewBlockRect {
+    block: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreviewDrag {
+    block: usize,
+    press_pos: egui::Pos2,
+    dragging: bool,
+}
+
 struct Preview {
     key: u64,
     tex: egui::TextureHandle,
     /// Size in 180-dpi dots (physical), independent of the texture resolution.
     phys: [f32; 2],
+    /// Rendered block bounds in 180-dpi physical tape coordinates, left to right.
+    block_rects: Vec<PreviewBlockRect>,
     len_mm: f32,
     overflow: bool,
     warnings: Vec<String>,
@@ -217,9 +235,27 @@ fn render_preview(
     let img = egui::ColorImage::from_rgba_unmultiplied([w, hh], &rgba);
     let len_mm = canvas_length_mm(&out.canvas, s, opts);
     let phys = [w as f32 / s as f32, hh as f32 / s as f32];
+    let margin_px = crate::proto::raster::margin_dots(opts.margin_mm, false) as usize * s;
+    let top_px = hh.saturating_sub(out.canvas.h) / 2;
+    let inv_s = 1.0 / s as f32;
+    let max_x = phys[0];
+    let block_rects = out
+        .block_rects
+        .iter()
+        .filter_map(|r| {
+            let x0 = (margin_px + r.x) as f32 * inv_s;
+            if x0 >= max_x {
+                return None;
+            }
+            let x1 = ((margin_px + r.x + r.w) as f32 * inv_s).min(max_x);
+            let y0 = (top_px + r.y) as f32 * inv_s;
+            let y1 = (top_px + r.y + r.h) as f32 * inv_s;
+            Some(PreviewBlockRect { block: r.block, x0, y0, x1, y1 })
+        })
+        .collect();
     let filter = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
     let tex = ctx.load_texture("preview", img, filter);
-    Preview { key, tex, phys, len_mm, overflow: out.overflow, warnings }
+    Preview { key, tex, phys, block_rects, len_mm, overflow: out.overflow, warnings }
 }
 
 pub struct App {
@@ -278,6 +314,14 @@ pub struct App {
     /// Minimized state for the spreadsheet box and each block box.
     data_collapsed: bool,
     collapsed: Vec<bool>,
+    /// Currently selected block (for editor sync).
+    selected_block: Option<usize>,
+    /// Brief accent-blue flash triggered when clicking/dropping a block in the preview.
+    block_flash: Option<(usize, Instant)>,
+    /// One-shot request to scroll the block editor to a newly selected block.
+    scroll_to_block: Option<usize>,
+    /// Active pointer press / horizontal drag-to-reorder state inside the preview.
+    preview_drag: Option<PreviewDrag>,
     /// Native file dialogs run off the UI frame (avoids macOS winit re-entrancy crashes).
     dialog_rx: crossbeam_channel::Receiver<DialogRes>,
     dialog_tx: crossbeam_channel::Sender<DialogRes>,
@@ -420,6 +464,10 @@ impl App {
             data_checked: Instant::now(),
             data_collapsed: false,
             collapsed: vec![],
+            selected_block: None,
+            block_flash: None,
+            scroll_to_block: None,
+            preview_drag: None,
             dialog_rx: {
                 // replaced right below with matched pair
                 let (_, rx) = crossbeam_channel::unbounded();
@@ -1613,6 +1661,10 @@ impl App {
                 self.last_click = None;
                 self.collapsed.clear();
                 self.data_collapsed = false;
+                self.selected_block = None;
+                self.block_flash = None;
+                self.scroll_to_block = None;
+                self.preview_drag = None;
                 self.reload_table();
                 self.p.doc_path = Some(path.display().to_string());
                 self.history = History::new(self.p.label.clone());
@@ -1677,6 +1729,12 @@ impl App {
         let data_changed = l.data != self.p.label.data;
         self.p.label = l;
         self.spell_target = None;
+        self.block_flash = None;
+        self.preview_drag = None;
+        self.scroll_to_block = None;
+        if self.selected_block.is_some_and(|i| i >= self.p.label.blocks.len()) {
+            self.selected_block = None;
+        }
         if data_changed {
             self.p.sel_rows.clear();
             self.preview_row = None;
@@ -2117,11 +2175,45 @@ impl App {
         }
     }
 
+    fn active_block_flash(&mut self, ctx: &egui::Context) -> Option<(usize, f32)> {
+        let (idx, started) = self.block_flash?;
+        if idx >= self.p.label.blocks.len() {
+            self.block_flash = None;
+            return None;
+        }
+        let dur_s = (self.dev.cfg.click_flash_ms.max(1) as f32) / 1000.0;
+        let k = flash_intensity(started.elapsed().as_secs_f32(), dur_s);
+        if k > 0.0 {
+            ctx.request_repaint();
+            Some((idx, k))
+        } else {
+            self.block_flash = None;
+            None
+        }
+    }
+
+    fn move_block(&mut self, from: usize, to: usize) {
+        let n = self.p.label.blocks.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        self.collapsed.resize(n, false);
+        let b = self.p.label.blocks.remove(from);
+        self.p.label.blocks.insert(to, b);
+        let c = self.collapsed.remove(from);
+        self.collapsed.insert(to, c);
+        self.selected_block = Some(to);
+        self.block_flash = Some((to, Instant::now()));
+        self.active_text_block = self.active_text_block.map(|idx| remap_moved_index(idx, from, to));
+        self.spell_target = None;
+    }
+
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
         let tape = self.tape();
         let Some(pv) = &self.preview else { return };
         let tex_id = pv.tex.id();
         let [w, h] = pv.phys;
+        let block_rects = pv.block_rects.clone();
         let len_mm = pv.len_mm;
         let overflow = pv.overflow;
         let warnings = pv.warnings.clone();
@@ -2199,6 +2291,21 @@ impl App {
         let avail_w = (ui.available_width() - 24.0).max(40.0);
         let scale = (avail_w / w).min(inner_h / h).clamp(0.12, 4.0);
         let size = Vec2::new(w, h) * scale;
+        let block_count = self.p.label.blocks.len();
+        if self.selected_block.is_some_and(|i| i >= block_count) {
+            self.selected_block = None;
+        }
+        if self.preview_drag.is_some_and(|d| d.block >= block_count) {
+            self.preview_drag = None;
+        }
+        let flash = self.active_block_flash(ui.ctx());
+        let mut pending_select: Option<usize> = None;
+        let mut pending_move: Option<(usize, usize)> = None;
+        let accent = self.dev.cfg.accent();
+        let sel_stroke = self.dev.cfg.preview_sel_stroke;
+        let sel_fill_alpha = self.dev.cfg.preview_sel_fill_alpha;
+        let hover_alpha = self.dev.cfg.preview_hover_alpha;
+        let drop_bar_w = self.dev.cfg.preview_drop_bar_width;
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
             .corner_radius(6.0)
@@ -2213,11 +2320,228 @@ impl App {
                         if top_pad > 0.5 {
                             ui.add_space(top_pad);
                         }
-                        let img = egui::Image::from_texture((tex_id, size)).corner_radius(2.0);
-                        ui.add(img).on_hover_text("Edges are the cut lines");
+                        let img = egui::Image::from_texture((tex_id, size))
+                            .corner_radius(2.0)
+                            .sense(egui::Sense::click_and_drag());
+                        let img_resp = ui.add(img);
+                        let img_rect = img_resp.rect;
+                        let sx = if w > 0.0 { img_rect.width() / w } else { 1.0 };
+                        let sy = if h > 0.0 { img_rect.height() / h } else { 1.0 };
+                        let screen_rects: Vec<(usize, egui::Rect)> = block_rects
+                            .iter()
+                            .filter(|r| r.block < block_count)
+                            .map(|r| {
+                                let rect = egui::Rect::from_min_max(
+                                    egui::pos2(img_rect.min.x + r.x0 * sx, img_rect.min.y + r.y0 * sy),
+                                    egui::pos2(img_rect.min.x + r.x1 * sx, img_rect.min.y + r.y1 * sy),
+                                );
+                                (r.block, rect)
+                            })
+                            .collect();
+                        let hit_block = |pos: egui::Pos2| -> Option<usize> {
+                            if pos.y < img_rect.min.y || pos.y > img_rect.max.y {
+                                return None;
+                            }
+                            screen_rects
+                                .iter()
+                                .filter(|(_, r)| pos.x >= r.min.x - 2.0 && pos.x <= r.max.x + 2.0)
+                                .min_by(|(_, a), (_, b)| {
+                                    (pos.x - a.center().x).abs().total_cmp(&(pos.x - b.center().x).abs())
+                                })
+                                .map(|(b, _)| *b)
+                        };
+                        let visible_blocks: Vec<usize> = screen_rects.iter().map(|(b, _)| *b).collect();
+                        let can_reorder = screen_rects.len() >= 2;
+
+                        if self.preview_drag.is_some_and(|d| !visible_blocks.contains(&d.block)) {
+                            self.preview_drag = None;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            if self.preview_drag.is_some() {
+                                self.preview_drag = None;
+                            } else if !ui.ctx().text_edit_focused() {
+                                self.selected_block = None;
+                                self.block_flash = None;
+                            }
+                        }
+
+                        let (primary_pressed, primary_down) =
+                            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+                        let pointer_pos = ui.ctx().pointer_interact_pos();
+
+                        if primary_pressed && img_resp.hovered() {
+                            if let Some(pos) = pointer_pos {
+                                if let Some(b) = hit_block(pos) {
+                                    self.preview_drag = Some(PreviewDrag { block: b, press_pos: pos, dragging: false });
+                                } else {
+                                    self.selected_block = None;
+                                    self.block_flash = None;
+                                    self.preview_drag = None;
+                                }
+                            }
+                        }
+
+                        if let Some(mut drag) = self.preview_drag {
+                            if primary_down {
+                                if !drag.dragging
+                                    && can_reorder
+                                    && let Some(pos) = pointer_pos
+                                    && (pos.x - drag.press_pos.x).abs() >= 5.0
+                                {
+                                    drag.dragging = true;
+                                }
+                                self.preview_drag = Some(drag);
+                            } else {
+                                self.preview_drag = None;
+                                if drag.dragging {
+                                    if let Some(pos) = pointer_pos {
+                                        let slot = preview_drop_slot(&screen_rects, pos.x);
+                                        if let Some(to) = drop_target_index(&visible_blocks, drag.block, slot) {
+                                            pending_move = Some((drag.block, to));
+                                        }
+                                    }
+                                } else {
+                                    pending_select = Some(drag.block);
+                                }
+                            }
+                        }
+
+                        let painter = ui.painter();
+
+                        if let Some(drag) = self.preview_drag.filter(|d| d.dragging) {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some((_, src_rect)) = screen_rects.iter().find(|(b, _)| *b == drag.block) {
+                                let src_box = *src_rect;
+                                painter.rect(
+                                    src_box,
+                                    1.5,
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 14),
+                                    egui::Stroke::new(1.5, accent.gamma_multiply(0.45)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if let Some(pos) = pointer_pos {
+                                    let dx = pos.x - drag.press_pos.x;
+                                    let ghost_w = src_box.width();
+                                    let max_min_x = (img_rect.max.x - ghost_w).max(img_rect.min.x);
+                                    let gx = (src_box.min.x + dx).clamp(img_rect.min.x, max_min_x);
+                                    let ghost = egui::Rect::from_min_size(
+                                        egui::pos2(gx, src_box.min.y),
+                                        src_box.size(),
+                                    );
+                                    painter.rect(
+                                        ghost,
+                                        1.5,
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            sel_fill_alpha.saturating_add(16),
+                                        ),
+                                        egui::Stroke::new(sel_stroke, accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    let slot = preview_drop_slot(&screen_rects, pos.x);
+                                    if drop_target_index(&visible_blocks, drag.block, slot).is_some() {
+                                        let bar_x = if slot == 0 {
+                                            (screen_rects[0].1.min.x - 4.0).max(img_rect.min.x + 2.0)
+                                        } else if slot >= screen_rects.len() {
+                                            (screen_rects[screen_rects.len() - 1].1.max.x + 4.0)
+                                                .min(img_rect.max.x - 2.0)
+                                        } else {
+                                            (screen_rects[slot - 1].1.max.x + screen_rects[slot].1.min.x) * 0.5
+                                        };
+                                        let bar_y0 = (src_box.min.y - 2.0).max(img_rect.min.y + 1.0);
+                                        let bar_y1 = (src_box.max.y + 2.0).min(img_rect.max.y - 1.0);
+                                        painter.line_segment(
+                                            [egui::pos2(bar_x, bar_y0), egui::pos2(bar_x, bar_y1)],
+                                            egui::Stroke::new(drop_bar_w, accent),
+                                        );
+                                        let cap_r = (drop_bar_w * 1.15).max(2.5);
+                                        painter.circle_filled(egui::pos2(bar_x, bar_y0), cap_r, accent);
+                                        painter.circle_filled(egui::pos2(bar_x, bar_y1), cap_r, accent);
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some((fidx, fk)) = flash
+                                && let Some((_, f_rect)) = screen_rects.iter().find(|(b, _)| *b == fidx)
+                            {
+                                let stroke_a = (255.0 * fk).round().clamp(0.0, 255.0) as u8;
+                                let fill_a = (sel_fill_alpha as f32 * fk).round().clamp(0.0, 255.0) as u8;
+                                painter.rect(
+                                    *f_rect,
+                                    1.5,
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), fill_a),
+                                    egui::Stroke::new(
+                                        sel_stroke,
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), stroke_a),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let hovered_block = if img_resp.hovered() {
+                                pointer_pos.and_then(hit_block)
+                            } else {
+                                None
+                            };
+                            if let Some(hov) = hovered_block {
+                                ui.ctx().set_cursor_icon(if can_reorder {
+                                    egui::CursorIcon::Grab
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
+                                let is_flashing_hov = flash.is_some_and(|(fi, _)| fi == hov);
+                                if !is_flashing_hov
+                                    && let Some((_, hov_rect)) = screen_rects.iter().find(|(b, _)| *b == hov)
+                                {
+                                    painter.rect(
+                                        *hov_rect,
+                                        1.5,
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            sel_fill_alpha / 2,
+                                        ),
+                                        egui::Stroke::new(
+                                            1.5,
+                                            Color32::from_rgba_unmultiplied(
+                                                accent.r(),
+                                                accent.g(),
+                                                accent.b(),
+                                                hover_alpha,
+                                            ),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let kind = self.p.label.blocks[hov].kind_name();
+                                let tip = if can_reorder {
+                                    format!("{kind} · Click to edit · Drag to reorder")
+                                } else {
+                                    format!("{kind} · Click to edit")
+                                };
+                                img_resp.on_hover_text(tip);
+                            } else {
+                                img_resp.on_hover_text("Edges are the cut lines");
+                            }
+                        }
                     });
                 });
             });
+        if let Some(idx) = pending_select
+            && idx < self.p.label.blocks.len()
+        {
+            self.selected_block = Some(idx);
+            self.block_flash = Some((idx, Instant::now()));
+            self.collapsed.resize(self.p.label.blocks.len(), false);
+            self.collapsed[idx] = false;
+            self.scroll_to_block = Some(idx);
+        }
+        if let Some((from, to)) = pending_move {
+            self.move_block(from, to);
+        }
 
         // Draggable splitter handle to resize the preview height (double-click toggles compact).
         let (handle_rect, handle_resp) = ui.allocate_exact_size(
@@ -2405,6 +2729,7 @@ impl App {
         let mut act: Option<(usize, Act)> = None;
         let n = self.p.label.blocks.len();
         self.collapsed.resize(n, false);
+        let flash = self.active_block_flash(ctx);
         let fonts = &self.fonts;
         let filter = &mut self.font_filter;
         let speller = &mut self.speller;
@@ -2416,6 +2741,12 @@ impl App {
         let seq_in_text: Vec<bool> = (0..seq_count).map(|k| self.p.label.sequence_in_text(k)).collect();
         let mut seq_idx = 0usize;
         let mut picked_image: Option<usize> = None;
+        let accent = self.dev.cfg.accent();
+        let card_sel_stroke = self.dev.cfg.card_sel_stroke;
+        let card_sel_fill_alpha = self.dev.cfg.card_sel_fill_alpha;
+        let keep_card_highlight = self.dev.cfg.keep_card_highlight;
+        let primary_pressed = ui.input(|inp| inp.pointer.primary_pressed());
+        let mut clicked_card: Option<usize> = None;
         for i in 0..n {
             let b = &mut self.p.label.blocks[i];
             let seq_info = if matches!(b, Block::Sequence(_)) {
@@ -2426,7 +2757,20 @@ impl App {
                 None
             };
             let minimized = &mut self.collapsed[i];
-            egui::Frame::group(ui.style()).inner_margin(10.0).show(ui, |ui| {
+            let flash_k = flash.filter(|(fi, _)| *fi == i).map(|(_, k)| k).unwrap_or(0.0);
+            let hl_k = if keep_card_highlight && self.selected_block == Some(i) { 1.0 } else { flash_k };
+            let mut frame = egui::Frame::group(ui.style()).inner_margin(10.0);
+            let card_radius = frame.corner_radius;
+            if hl_k > 0.0 {
+                let base_fill = if frame.fill == Color32::TRANSPARENT {
+                    ui.visuals().panel_fill
+                } else {
+                    frame.fill
+                };
+                let fill_a = (card_sel_fill_alpha as f32 * hl_k).round().clamp(0.0, 255.0) as u8;
+                frame = frame.fill(tint_color(base_fill, accent, fill_a));
+            }
+            let card = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     icons::collapse_button(ui, minimized);
@@ -2487,6 +2831,28 @@ impl App {
                     }
                 }
             });
+            if hl_k > 0.0 {
+                let stroke_a = (255.0 * hl_k).round().clamp(0.0, 255.0) as u8;
+                ui.painter().rect_stroke(
+                    card.response.rect,
+                    card_radius,
+                    egui::Stroke::new(
+                        card_sel_stroke,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), stroke_a),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if self.scroll_to_block == Some(i) {
+                ui.scroll_to_rect(card.response.rect, Some(egui::Align::Center));
+                self.scroll_to_block = None;
+            }
+            if primary_pressed && ui.rect_contains_pointer(card.response.rect) {
+                clicked_card = Some(i);
+            }
+        }
+        if let Some(i) = clicked_card {
+            self.selected_block = Some(i);
         }
         if let Some(i) = picked_image {
             self.spawn_dialog(ctx, move || {
@@ -2498,26 +2864,53 @@ impl App {
         }
         if act.is_some() {
             self.spell_target = None; // its block index is stale once blocks move
+            self.preview_drag = None;
+            self.block_flash = None;
         }
         let blocks = &mut self.p.label.blocks;
+        let swap_idx = |slot: &mut Option<usize>, a: usize, b: usize| {
+            if let Some(cur) = slot {
+                if *cur == a {
+                    *cur = b;
+                } else if *cur == b {
+                    *cur = a;
+                }
+            }
+        };
         match act {
             Some((i, Act::Up)) => {
                 blocks.swap(i, i - 1);
                 self.collapsed.swap(i, i - 1);
+                swap_idx(&mut self.selected_block, i, i - 1);
+                swap_idx(&mut self.active_text_block, i, i - 1);
             }
             Some((i, Act::Down)) => {
                 blocks.swap(i, i + 1);
                 self.collapsed.swap(i, i + 1);
+                swap_idx(&mut self.selected_block, i, i + 1);
+                swap_idx(&mut self.active_text_block, i, i + 1);
             }
             Some((i, Act::Del)) => {
                 blocks.remove(i);
                 self.collapsed.remove(i);
+                for slot in [&mut self.selected_block, &mut self.active_text_block] {
+                    if let Some(cur) = *slot {
+                        *slot = if cur == i { None } else if cur > i { Some(cur - 1) } else { Some(cur) };
+                    }
+                }
             }
             Some((i, Act::Dup)) => {
                 let c = blocks[i].clone();
                 blocks.insert(i + 1, c);
                 let col = self.collapsed[i];
                 self.collapsed.insert(i + 1, col);
+                for slot in [&mut self.selected_block, &mut self.active_text_block] {
+                    if let Some(cur) = *slot
+                        && cur > i
+                    {
+                        *slot = Some(cur + 1);
+                    }
+                }
             }
             None => {}
         }
@@ -2679,6 +3072,10 @@ impl App {
                 self.last_click = None;
                 self.collapsed.clear();
                 self.data_collapsed = false;
+                self.selected_block = None;
+                self.block_flash = None;
+                self.scroll_to_block = None;
+                self.preview_drag = None;
                 self.reload_table();
                 self.history = History::new(self.p.label.clone());
             }
@@ -3748,6 +4145,74 @@ fn remap_rows(old: &[Vec<String>], new: &[Vec<String>], sel: &[usize]) -> Vec<us
     out
 }
 
+/// Smooth click-flash envelope: crisp hold for the first 25%, quadratic ease-out for the rest.
+fn flash_intensity(elapsed_s: f32, duration_s: f32) -> f32 {
+    if duration_s <= 0.0 || elapsed_s >= duration_s {
+        return 0.0;
+    }
+    let t = (elapsed_s / duration_s).clamp(0.0, 1.0);
+    if t <= 0.25 {
+        1.0
+    } else {
+        let u = (t - 0.25) / 0.75;
+        (1.0 - u) * (1.0 - u)
+    }
+}
+
+/// Blend `tint` over opaque `base` at `alpha` (0..=255) for theme-safe card highlights.
+fn tint_color(base: Color32, tint: Color32, alpha: u8) -> Color32 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    Color32::from_rgb(
+        ((base.r() as u32 * inv + tint.r() as u32 * a) / 255) as u8,
+        ((base.g() as u32 * inv + tint.g() as u32 * a) / 255) as u8,
+        ((base.b() as u32 * inv + tint.b() as u32 * a) / 255) as u8,
+    )
+}
+
+/// Which gap slot (`0..=rects.len()`) a horizontal pointer falls into among left-to-right rects.
+fn preview_drop_slot(rects: &[(usize, egui::Rect)], pointer_x: f32) -> usize {
+    for (i, (_, r)) in rects.iter().enumerate() {
+        if pointer_x < r.center().x {
+            return i;
+        }
+    }
+    rects.len()
+}
+
+/// Map a visible drop slot (`0..=visible_blocks.len()`) to the final `Vec<Block>` insertion index
+/// after removing `from_block`. Returns `None` when dropping in place (no visual order change).
+fn drop_target_index(visible_blocks: &[usize], from_block: usize, slot: usize) -> Option<usize> {
+    if visible_blocks.is_empty() {
+        return None;
+    }
+    if let Some(pos) = visible_blocks.iter().position(|&b| b == from_block)
+        && (slot == pos || slot == pos + 1)
+    {
+        return None;
+    }
+    let anchor = if slot < visible_blocks.len() {
+        visible_blocks[slot]
+    } else {
+        visible_blocks.last()? + 1
+    };
+    let insert_at = if from_block < anchor { anchor - 1 } else { anchor };
+    (insert_at != from_block).then_some(insert_at)
+}
+
+/// Follow an element index across `remove(from)` followed by `insert(to, _)`.
+fn remap_moved_index(idx: usize, from: usize, to: usize) -> usize {
+    if idx == from {
+        to
+    } else if from < to && idx > from && idx <= to {
+        idx - 1
+    } else if to < from && idx >= to && idx < from {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
 /// The first `max_w` columns of a `w`×`h` RGBA image.
 fn crop_width(rgba: Vec<u8>, w: usize, h: usize, max_w: usize) -> (usize, Vec<u8>) {
     if w <= max_w {
@@ -4195,12 +4660,49 @@ mod tests {
         assert_eq!(g.filter(-20.0, 0.0, Some(MouseWheelSource::Wheel), 3.00, true, true), 0.0);
         assert_eq!(g.filter(-20.0, -20.0, Some(MouseWheelSource::Wheel), 3.02, true, true), -20.0);
     }
+
+    #[test]
+    fn preview_drop_slot_and_target_index_handle_reorders_and_hidden_blocks() {
+        let r = |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x1, 20.0));
+        let rects = vec![(0, r(10.0, 50.0)), (2, r(60.0, 100.0)), (3, r(110.0, 150.0))];
+        assert_eq!(preview_drop_slot(&rects, 5.0), 0);
+        assert_eq!(preview_drop_slot(&rects, 29.0), 0);
+        assert_eq!(preview_drop_slot(&rects, 31.0), 1);
+        assert_eq!(preview_drop_slot(&rects, 85.0), 2);
+        assert_eq!(preview_drop_slot(&rects, 160.0), 3);
+
+        // Simple contiguous blocks [0, 1, 2]
+        assert_eq!(drop_target_index(&[0, 1, 2], 0, 0), None);
+        assert_eq!(drop_target_index(&[0, 1, 2], 0, 1), None);
+        assert_eq!(drop_target_index(&[0, 1, 2], 0, 2), Some(1));
+        assert_eq!(drop_target_index(&[0, 1, 2], 0, 3), Some(2));
+        assert_eq!(drop_target_index(&[0, 1, 2], 2, 0), Some(0));
+        assert_eq!(drop_target_index(&[0, 1, 2], 2, 1), Some(1));
+        assert_eq!(drop_target_index(&[0, 1, 2], 2, 2), None);
+        assert_eq!(drop_target_index(&[0, 1, 2], 2, 3), None);
+
+        // Hidden block at index 1: visible [0, 2]
+        assert_eq!(drop_target_index(&[0, 2], 0, 0), None);
+        assert_eq!(drop_target_index(&[0, 2], 0, 1), None);
+        assert_eq!(drop_target_index(&[0, 2], 0, 2), Some(2));
+        assert_eq!(drop_target_index(&[0, 2], 2, 0), Some(0));
+        assert_eq!(drop_target_index(&[0, 2], 2, 1), None);
+        assert_eq!(drop_target_index(&[0, 2], 2, 2), None);
+
+        // Index remapping across remove(from) + insert(to)
+        assert_eq!(remap_moved_index(0, 0, 2), 2);
+        assert_eq!(remap_moved_index(1, 0, 2), 0);
+        assert_eq!(remap_moved_index(2, 0, 2), 1);
+        assert_eq!(remap_moved_index(2, 2, 0), 0);
+        assert_eq!(remap_moved_index(0, 2, 0), 1);
+        assert_eq!(remap_moved_index(1, 2, 0), 2);
+    }
 }
 
 /// Trackpad scroll-chaining gate for a nested vertical `ScrollArea` (the Excel table):
 /// adds a small edge threshold (`TABLE_EDGE_SCROLL_THRESHOLD`), and once any trackpad motion
 /// (active swipe or momentum) goes past it, continues smoothly into the outer editor ScrollArea.
-const TABLE_EDGE_SCROLL_THRESHOLD: f32 = 24.0;
+const TABLE_EDGE_SCROLL_THRESHOLD: f32 = 60.0;
 const TABLE_EDGE_PAUSE_SECS: f64 = 0.15;
 
 #[derive(Clone, Copy, Debug)]
