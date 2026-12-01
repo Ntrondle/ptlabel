@@ -2,6 +2,11 @@
 
 All notable changes to PTLabel are documented in this file.
 
+## [2.5.2] - 2026-12-01
+
+### Rich Text Formatting
+- **Inline bold inside Text blocks:** Highlight any part of a Text block (including `{Column}` spreadsheet placeholders) and click **B** or press `⌘B` / `Ctrl+B` to toggle bold on just that selection while keeping the rest regular. Bold ranges display live in the text area, stay synced while editing or spellchecking, work with automatic wrapping and rotation, and save cleanly in `.ptlabel` files. Clicking **B** with nothing selected continues to toggle whole-block bold.
+
 ## [2.5.1] - 2026-12-01
 
 ### Text & Spreadsheet Layout
