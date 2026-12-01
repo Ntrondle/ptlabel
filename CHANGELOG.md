@@ -2,6 +2,19 @@
 
 All notable changes to PTLabel are documented in this file.
 
+## [2.5.0] - 2026-12-01
+
+### Interactive Preview
+- **Click-to-select & drag-to-reorder blocks:** Click any block directly in the live label preview to select and scroll to its editor card, or drag blocks horizontally in the preview to reorder them with a live drop-slot indicator.
+
+### Settings & Updates
+- **Settings dialog (`⌘,` / `Ctrl+,`):** Centralised preferences for appearance theme, auto-connect on launch, default offline tape, saved Wi-Fi hosts, automatic/manual update checks, and clearing recent files.
+- **macOS application menu items:** Added **Check for Updates…** and **Settings… (`⌘,`)** to the native **PTLabel** menu bar (with matching menu entries on Windows).
+
+### Fixes & Polish
+- **Steadier Excel table trackpad scroll:** Raised the nested table edge scroll threshold to `60 px`.
+- **Blank-block bounds fix:** Fixed a debug-mode integer underflow in `Canvas::ink_bounds()` when measuring blank/spacer blocks.
+
 ## [2.4.3] - 2026-11-25
 
 ### Layout & UI Polish
