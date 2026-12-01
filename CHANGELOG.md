@@ -2,6 +2,11 @@
 
 All notable changes to PTLabel are documented in this file.
 
+## [2.5.1] - 2026-12-01
+
+### Text & Spreadsheet Layout
+- **Automatic text wrapping (`Wrap`):** Added a **Wrap** control to the Text block toolbar (`Off`, **Balanced lines** for `2–12` roughly equal lines, or **Max width (mm)** for `5–300 mm`) so long text or spreadsheet row names split cleanly across lines instead of stretching labels out. Breaks preferentially on spaces, then delimiters (`_`, `-`, `/`, `,`, `:`, etc.), and falls back to character boundaries only for very long indivisible identifiers.
+
 ## [2.5.0] - 2026-12-01
 
 ### Interactive Preview
