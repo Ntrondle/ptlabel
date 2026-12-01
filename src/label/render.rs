@@ -95,6 +95,7 @@ impl Canvas {
     pub fn ink_bounds(&self) -> Option<(usize, usize, usize, usize)> {
         let (mut min_x, mut min_y) = (self.w, self.h);
         let (mut max_x, mut max_y) = (0usize, 0usize);
+        let mut any = false;
         for y in 0..self.h {
             let row = &self.px[y * self.w..(y + 1) * self.w];
             if let Some(first) = row.iter().position(|&a| a > 0) {
@@ -103,9 +104,10 @@ impl Canvas {
                 max_x = max_x.max(last);
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
+                any = true;
             }
         }
-        (min_x <= max_x && min_y <= max_y).then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+        any.then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
     }
 }
 

@@ -4640,20 +4640,24 @@ mod tests {
     fn nested_scroll_gate_breaks_through_on_trackpad_threshold() {
         use egui::MouseWheelSource;
         let mut g = NestedScrollGate::default();
+        let half = TABLE_EDGE_SCROLL_THRESHOLD * 0.6;
+        let excess = half * 2.0 - TABLE_EDGE_SCROLL_THRESHOLD;
         // Scroll inside table (consumed by inner ScrollArea).
         assert_eq!(g.filter(-20.0, 0.0, Some(MouseWheelSource::Trackpad), 1.00, true, true), 0.0);
-        // Hit bottom edge: push below threshold (24 px) is absorbed, pushing past unlocks and passes excess.
-        assert_eq!(g.filter(-16.0, -16.0, Some(MouseWheelSource::Trackpad), 1.02, true, true), 0.0);
-        assert_eq!(g.filter(-16.0, -16.0, Some(MouseWheelSource::Trackpad), 1.04, true, true), -8.0);
+        // Hit bottom edge: push below threshold is absorbed, pushing past unlocks and passes excess.
+        assert_eq!(g.filter(-half, -half, Some(MouseWheelSource::Trackpad), 1.02, true, true), 0.0);
+        assert!((g.filter(-half, -half, Some(MouseWheelSource::Trackpad), 1.04, true, true) + excess).abs() < 1e-4);
         // Once unlocked, both Trackpad and Momentum pass straight through to the outer ScrollArea.
         assert_eq!(g.filter(-15.0, -15.0, Some(MouseWheelSource::Trackpad), 1.06, true, true), -15.0);
         assert_eq!(g.filter(-10.0, -10.0, Some(MouseWheelSource::Momentum), 1.08, true, true), -10.0);
 
         // Scrolling back inside resets the gate; momentum past the threshold also breaks through
         // smoothly in one continuous motion (no need to stop and scroll again).
+        let mom = TABLE_EDGE_SCROLL_THRESHOLD * 0.55;
+        let mom_excess = mom * 2.0 - TABLE_EDGE_SCROLL_THRESHOLD;
         assert_eq!(g.filter(12.0, 0.0, Some(MouseWheelSource::Trackpad), 2.00, true, true), 0.0);
-        assert_eq!(g.filter(-15.0, -15.0, Some(MouseWheelSource::Momentum), 2.02, true, true), 0.0);
-        assert_eq!(g.filter(-15.0, -15.0, Some(MouseWheelSource::Momentum), 2.04, true, true), -6.0);
+        assert_eq!(g.filter(-mom, -mom, Some(MouseWheelSource::Momentum), 2.02, true, true), 0.0);
+        assert!((g.filter(-mom, -mom, Some(MouseWheelSource::Momentum), 2.04, true, true) + mom_excess).abs() < 1e-4);
         assert_eq!(g.filter(-10.0, -10.0, Some(MouseWheelSource::Momentum), 2.06, true, true), -10.0);
 
         // Mouse wheel always passes straight through at the edge.
