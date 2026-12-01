@@ -1421,8 +1421,7 @@ fn is_wrap_delim(c: char) -> bool {
 }
 
 fn join_tokens(tokens: &[WrapToken<'_>]) -> StyledLine {
-    let mut runs: Vec<(String, bool)> = Vec::new();
-    let mut push_run = |s: &str, bold: bool| {
+    fn push_run(runs: &mut Vec<(String, bool)>, s: &str, bold: bool) {
         if s.is_empty() {
             return;
         }
@@ -1433,14 +1432,15 @@ fn join_tokens(tokens: &[WrapToken<'_>]) -> StyledLine {
         } else {
             runs.push((s.to_string(), bold));
         }
-    };
+    }
+    let mut runs: Vec<(String, bool)> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if i > 0 && t.space_before {
             let sp_bold = runs.last().is_some_and(|(_, b)| *b) && t.s.bold.first().copied().unwrap_or(false);
-            push_run(" ", sp_bold);
+            push_run(&mut runs, " ", sp_bold);
         }
         for (seg, b) in styled_runs(t.s) {
-            push_run(seg, b);
+            push_run(&mut runs, seg, b);
         }
     }
     StyledLine { runs }
@@ -2209,7 +2209,7 @@ mod tests {
             ..Default::default()
         };
 
-        let ink = |lbl: &Label| -> u64 {
+        let mut ink = |lbl: &Label| -> u64 {
             r.render_canvas(lbl, &tape, &Vars::default(), &opts, SS)
                 .canvas
                 .px
