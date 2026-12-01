@@ -68,7 +68,13 @@ pub struct TextBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bold_spans: Vec<(usize, usize)>,
     pub italic: bool,
+    /// Optional per-character italic ranges `[start, end)` in char indices into `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub italic_spans: Vec<(usize, usize)>,
     pub underline: bool,
+    /// Optional per-character underline ranges `[start, end)` in char indices into `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub underline_spans: Vec<(usize, usize)>,
     pub align: Align,
     /// Baseline-to-baseline distance as a multiple of the font's line box.
     pub line_spacing: f32,
@@ -89,12 +95,38 @@ impl Default for TextBlock {
             bold: false,
             bold_spans: Vec::new(),
             italic: false,
+            italic_spans: Vec::new(),
             underline: false,
+            underline_spans: Vec::new(),
             align: Align::Center,
             line_spacing: 1.0,
             rotation: Rotation::R0,
             wrap: TextWrap::None,
         }
+    }
+}
+
+impl TextBlock {
+    pub fn style_channel(&self, kind: StyleKind) -> (bool, &[(usize, usize)]) {
+        match kind {
+            StyleKind::Bold => (self.bold, &self.bold_spans),
+            StyleKind::Italic => (self.italic, &self.italic_spans),
+            StyleKind::Underline => (self.underline, &self.underline_spans),
+        }
+    }
+
+    pub fn style_channel_mut(&mut self, kind: StyleKind) -> (&mut bool, &mut Vec<(usize, usize)>) {
+        match kind {
+            StyleKind::Bold => (&mut self.bold, &mut self.bold_spans),
+            StyleKind::Italic => (&mut self.italic, &mut self.italic_spans),
+            StyleKind::Underline => (&mut self.underline, &mut self.underline_spans),
+        }
+    }
+
+    pub fn clear_inline_spans(&mut self) {
+        self.bold_spans.clear();
+        self.italic_spans.clear();
+        self.underline_spans.clear();
     }
 }
 
@@ -340,21 +372,41 @@ pub struct Vars {
     pub row: Option<Arc<Record>>,
 }
 
-/// Expanded text paired with a per-character bold flag (1:1 with `text.chars()`).
+/// Per-character inline formatting flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CharStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+/// Which inline style channel to query or toggle on a [`TextBlock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleKind {
+    Bold,
+    Italic,
+    Underline,
+}
+
+impl StyleKind {
+    pub const ALL: [StyleKind; 3] = [Self::Bold, Self::Italic, Self::Underline];
+}
+
+/// Expanded text paired with per-character formatting flags (1:1 with `text.chars()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledText {
     pub text: String,
-    pub bold: Vec<bool>,
+    pub style: Vec<CharStyle>,
 }
 
 impl StyledText {
-    pub fn uniform(text: String, bold: bool) -> Self {
+    pub fn uniform(text: String, style: CharStyle) -> Self {
         let n = text.chars().count();
-        Self { text, bold: vec![bold; n] }
+        Self { text, style: vec![style; n] }
     }
 }
 
-/// Clamp, sort, and coalesce bold character spans to `0..max_len`.
+/// Clamp, sort, and coalesce character spans to `0..max_len`.
 pub fn normalize_spans(spans: &mut Vec<(usize, usize)>, max_len: usize) {
     spans.retain_mut(|(s, e)| {
         *s = (*s).min(max_len);
@@ -375,36 +427,37 @@ pub fn normalize_spans(spans: &mut Vec<(usize, usize)>, max_len: usize) {
     *spans = out;
 }
 
-pub fn char_is_bold(default_bold: bool, spans: &[(usize, usize)], idx: usize) -> bool {
-    default_bold || spans.iter().any(|&(s, e)| idx >= s && idx < e)
+pub fn char_has_style(default_on: bool, spans: &[(usize, usize)], idx: usize) -> bool {
+    default_on || spans.iter().any(|&(s, e)| idx >= s && idx < e)
 }
 
-/// True if every character in `start..end` is bold.
-pub fn is_range_bold(default_bold: bool, spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+/// True if every character in `start..end` has the style enabled.
+pub fn is_range_styled(default_on: bool, spans: &[(usize, usize)], start: usize, end: usize) -> bool {
     if start >= end {
-        return default_bold;
+        return default_on;
     }
-    if default_bold {
+    if default_on {
         return true;
     }
     (start..end).all(|i| spans.iter().any(|&(s, e)| i >= s && i < e))
 }
 
-/// Toggle bold formatting on the character range `[start, end)` of a [`TextBlock`].
-pub fn toggle_bold_range(t: &mut TextBlock, start: usize, end: usize) {
+/// Toggle bold, italic, or underline on the character range `[start, end)` of a [`TextBlock`].
+pub fn toggle_style_range(t: &mut TextBlock, kind: StyleKind, start: usize, end: usize) {
     let len = t.text.chars().count();
     let (a, b) = (start.min(len), end.min(len));
     if a >= b {
         return;
     }
-    if t.bold {
-        t.bold = false;
-        t.bold_spans = vec![(0, len)];
+    let (flag, spans) = t.style_channel_mut(kind);
+    if *flag {
+        *flag = false;
+        *spans = vec![(0, len)];
     }
-    normalize_spans(&mut t.bold_spans, len);
-    if is_range_bold(false, &t.bold_spans, a, b) {
-        let mut next = Vec::with_capacity(t.bold_spans.len() + 1);
-        for &(s, e) in &t.bold_spans {
+    normalize_spans(spans, len);
+    if is_range_styled(false, spans, a, b) {
+        let mut next = Vec::with_capacity(spans.len() + 1);
+        for &(s, e) in spans.iter() {
             if e <= a || s >= b {
                 next.push((s, e));
             } else {
@@ -416,10 +469,10 @@ pub fn toggle_bold_range(t: &mut TextBlock, start: usize, end: usize) {
                 }
             }
         }
-        t.bold_spans = next;
+        *spans = next;
     } else {
-        t.bold_spans.push((a, b));
-        normalize_spans(&mut t.bold_spans, len);
+        spans.push((a, b));
+        normalize_spans(spans, len);
     }
 }
 
@@ -429,7 +482,7 @@ pub fn sync_spans_on_edit(
     new: &str,
     spans: &mut Vec<(usize, usize)>,
     cursor_hint: Option<usize>,
-    insert_bold: Option<bool>,
+    insert_on: Option<bool>,
 ) {
     if old == new {
         return;
@@ -455,16 +508,16 @@ pub fn sync_spans_on_edit(
     let new_end = new_len - suffix;
     let ins_len = new_end - prefix;
 
-    let ins_bold = match insert_bold {
+    let ins_on = match insert_on {
         Some(b) => b,
         None if ins_len == 0 => false,
         None => {
-            if old_end > prefix && is_range_bold(false, spans, prefix, old_end) {
+            if old_end > prefix && is_range_styled(false, spans, prefix, old_end) {
                 true
-            } else if ins_len == 1 && new_c[prefix] == '\n' && !char_is_bold(false, spans, prefix) {
+            } else if ins_len == 1 && new_c[prefix] == '\n' && !char_has_style(false, spans, prefix) {
                 false
             } else if prefix > 0 && old_c[prefix - 1] != '\n' {
-                char_is_bold(false, spans, prefix - 1)
+                char_has_style(false, spans, prefix - 1)
             } else {
                 false
             }
@@ -480,7 +533,7 @@ pub fn sync_spans_on_edit(
             next.push((s.max(old_end) - old_end + new_end, e - old_end + new_end));
         }
     }
-    if ins_len > 0 && ins_bold {
+    if ins_len > 0 && ins_on {
         next.push((prefix, new_end));
     }
     normalize_spans(&mut next, new_len);
@@ -551,20 +604,30 @@ pub fn expand(s: &str, v: &Vars) -> String {
     out
 }
 
-/// Like [`expand`], while preserving per-character inline bold spans (including across expanded
-/// placeholders — bolding either `{Col}` or `Col` inside it makes the expanded value bold).
-pub fn expand_styled(s: &str, default_bold: bool, spans: &[(usize, usize)], v: &Vars) -> StyledText {
-    if default_bold || spans.is_empty() {
-        return StyledText::uniform(expand(s, v), default_bold);
+/// Like [`expand`], while preserving per-character inline bold, italic, and underline spans
+/// (including across expanded placeholders — styling `{Col}` or `Col` inside it styles the value).
+pub fn expand_styled(t: &TextBlock, v: &Vars) -> StyledText {
+    let base = CharStyle { bold: t.bold, italic: t.italic, underline: t.underline };
+    let has_inline = (!t.bold && !t.bold_spans.is_empty())
+        || (!t.italic && !t.italic_spans.is_empty())
+        || (!t.underline && !t.underline_spans.is_empty());
+    if !has_inline {
+        return StyledText::uniform(expand(&t.text, v), base);
     }
+    let char_style = |c: usize| CharStyle {
+        bold: char_has_style(t.bold, &t.bold_spans, c),
+        italic: char_has_style(t.italic, &t.italic_spans, c),
+        underline: char_has_style(t.underline, &t.underline_spans, c),
+    };
     let now = chrono::Local::now();
+    let s = t.text.as_str();
     let mut text = String::with_capacity(s.len() + 8);
-    let mut bold = Vec::with_capacity(s.len() + 8);
-    let push_lit = |lit: &str, start_c: usize, text: &mut String, bold: &mut Vec<bool>| -> usize {
+    let mut style = Vec::with_capacity(s.len() + 8);
+    let push_lit = |lit: &str, start_c: usize, text: &mut String, style: &mut Vec<CharStyle>| -> usize {
         text.push_str(lit);
         let mut c = start_c;
         for _ in lit.chars() {
-            bold.push(char_is_bold(false, spans, c));
+            style.push(char_style(c));
             c += 1;
         }
         c
@@ -572,15 +635,15 @@ pub fn expand_styled(s: &str, default_bold: bool, spans: &[(usize, usize)], v: &
     let mut rest = s;
     let mut pos = 0usize;
     while let Some(i) = rest.find('{') {
-        pos = push_lit(&rest[..i], pos, &mut text, &mut bold);
+        pos = push_lit(&rest[..i], pos, &mut text, &mut style);
         let after = &rest[i + 1..];
         let Some(j) = after.find('}') else {
-            let _ = push_lit(&rest[i..], pos, &mut text, &mut bold);
-            return StyledText { text, bold };
+            let _ = push_lit(&rest[i..], pos, &mut text, &mut style);
+            return StyledText { text, style };
         };
         let key = &after[..j];
         if let Some(k) = key.rfind('{') {
-            pos = push_lit(&rest[i..i + 1 + k], pos, &mut text, &mut bold);
+            pos = push_lit(&rest[i..i + 1 + k], pos, &mut text, &mut style);
             rest = &after[k..];
             continue;
         }
@@ -588,19 +651,23 @@ pub fn expand_styled(s: &str, default_bold: bool, spans: &[(usize, usize)], v: &
         let ph_end = pos + ph_len;
         match resolve_key(key, v, &now) {
             Some(r) => {
-                let ph_bold = (pos..ph_end).any(|c| char_is_bold(false, spans, c));
+                let ph_style = CharStyle {
+                    bold: (pos..ph_end).any(|c| char_has_style(t.bold, &t.bold_spans, c)),
+                    italic: (pos..ph_end).any(|c| char_has_style(t.italic, &t.italic_spans, c)),
+                    underline: (pos..ph_end).any(|c| char_has_style(t.underline, &t.underline_spans, c)),
+                };
                 text.push_str(&r);
-                bold.extend(std::iter::repeat_n(ph_bold, r.chars().count()));
+                style.extend(std::iter::repeat_n(ph_style, r.chars().count()));
             }
             None => {
-                let _ = push_lit(&rest[i..i + 1 + j + 1], pos, &mut text, &mut bold);
+                let _ = push_lit(&rest[i..i + 1 + j + 1], pos, &mut text, &mut style);
             }
         }
         pos = ph_end;
         rest = &after[j + 1..];
     }
-    let _ = push_lit(rest, pos, &mut text, &mut bold);
-    StyledText { text, bold }
+    let _ = push_lit(rest, pos, &mut text, &mut style);
+    StyledText { text, style }
 }
 
 #[cfg(test)]
@@ -695,21 +762,29 @@ mod tests {
     }
 
     #[test]
-    fn inline_bold_spans_toggle_sync_and_expand() {
+    fn inline_style_spans_toggle_sync_and_expand() {
         let mut t = TextBlock { text: "Sample A\n2026".into(), ..Default::default() };
-        toggle_bold_range(&mut t, 0, 6);
+        toggle_style_range(&mut t, StyleKind::Bold, 0, 6);
+        toggle_style_range(&mut t, StyleKind::Italic, 7, 8);
+        toggle_style_range(&mut t, StyleKind::Underline, 0, 8);
         assert_eq!(t.bold_spans, vec![(0, 6)]);
-        assert!(!t.bold);
-        assert!(is_range_bold(t.bold, &t.bold_spans, 0, 6));
-        assert!(!is_range_bold(t.bold, &t.bold_spans, 0, 8));
+        assert_eq!(t.italic_spans, vec![(7, 8)]);
+        assert_eq!(t.underline_spans, vec![(0, 8)]);
+        assert!(!t.bold && !t.italic && !t.underline);
+        assert!(is_range_styled(t.bold, &t.bold_spans, 0, 6));
+        assert!(!is_range_styled(t.bold, &t.bold_spans, 0, 8));
+        assert!(is_range_styled(t.italic, &t.italic_spans, 7, 8));
+        assert!(is_range_styled(t.underline, &t.underline_spans, 0, 8));
 
-        // Un-bolding a sub-range splits cleanly; whole-block bold materializes spans when partially unbolded.
-        toggle_bold_range(&mut t, 2, 4);
+        // Un-styling a sub-range splits cleanly; whole-block style materializes spans when partially unstyled.
+        toggle_style_range(&mut t, StyleKind::Bold, 2, 4);
         assert_eq!(t.bold_spans, vec![(0, 2), (4, 6)]);
-        let mut all = TextBlock { text: "Hello world".into(), bold: true, ..Default::default() };
-        toggle_bold_range(&mut all, 6, 11);
-        assert!(!all.bold);
-        assert_eq!(all.bold_spans, vec![(0, 6)]);
+        let mut all = TextBlock { text: "Hello world".into(), italic: true, underline: true, ..Default::default() };
+        toggle_style_range(&mut all, StyleKind::Italic, 6, 11);
+        toggle_style_range(&mut all, StyleKind::Underline, 0, 5);
+        assert!(!all.italic && !all.underline);
+        assert_eq!(all.italic_spans, vec![(0, 6)]);
+        assert_eq!(all.underline_spans, vec![(5, 11)]);
 
         // Sync across insertion, deletion, newline at end, and UTF-8.
         let mut spans = vec![(0, 6)];
@@ -724,16 +799,28 @@ mod tests {
         sync_spans_on_edit("Title\n", "Title\nsub", &mut title, Some(9), None);
         assert_eq!(title, vec![(0, 5)]);
 
-        // Expanding placeholders preserves bold even if only the inner column name was bolded.
+        // Expanding placeholders preserves independent bold/italic/underline flags.
         let row = Record { headers: Arc::new(vec!["Sample".into(), "Bin".into()]), values: vec!["B16".into(), "A2".into()] };
         let v = Vars { row: Some(Arc::new(row)), ..Default::default() };
-        let styled = expand_styled("{Sample} {Bin}", false, &[(1, 7)], &v);
+        let tb = TextBlock {
+            text: "{Sample} {Bin}".into(),
+            bold_spans: vec![(1, 7)],
+            italic_spans: vec![(9, 14)],
+            underline_spans: vec![(0, 8)],
+            ..Default::default()
+        };
+        let styled = expand_styled(&tb, &v);
         assert_eq!(styled.text, "B16 A2");
-        assert_eq!(styled.bold, vec![true, true, true, false, false, false]);
+        let b_u = CharStyle { bold: true, italic: false, underline: true };
+        let plain = CharStyle::default();
+        let ital = CharStyle { bold: false, italic: true, underline: false };
+        assert_eq!(styled.style, vec![b_u, b_u, b_u, plain, ital, ital]);
 
-        // Round-trip serde preserves bold_spans and omits it when empty.
+        // Round-trip serde preserves all inline spans and omits them when empty.
         let json_plain = serde_json::to_string(&TextBlock::default()).unwrap();
         assert!(!json_plain.contains("bold_spans"));
+        assert!(!json_plain.contains("italic_spans"));
+        assert!(!json_plain.contains("underline_spans"));
         let back: TextBlock = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         assert_eq!(back, t);
     }

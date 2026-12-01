@@ -4,7 +4,7 @@
 //! - preview: s = 4 (720 dpi), kept antialiased and tinted with the cassette colours.
 
 use super::{
-    Align, BarKind, BarcodeBlock, Block, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock,
+    Align, BarKind, BarcodeBlock, Block, CharStyle, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock,
     StyledText, TextBlock, TextWrap, Vars, expand, expand_styled,
 };
 use crate::proto::raster::{feed_dpmm, margin_dots, min_lines};
@@ -243,7 +243,7 @@ impl Renderer {
         for (block_idx, b) in label.blocks.iter().enumerate() {
             let (r, auto_text) = match b {
                 Block::Text(t) => {
-                    let styled = expand_styled(&t.text, t.bold, &t.bold_spans, vars);
+                    let styled = expand_styled(t, vars);
                     let c = self.text_block(t, &styled, inner_h, s, 1.0);
                     let auto = t.size_pt.is_none().then(|| (t.clone(), styled));
                     (Ok(c), auto)
@@ -257,7 +257,8 @@ impl Renderer {
                         continue;
                     }
                     let text = vars.seqs.get(idx).cloned().unwrap_or_else(|| q.format(vars.index, vars));
-                    let styled = StyledText::uniform(text, q.style.bold);
+                    let base = CharStyle { bold: q.style.bold, italic: q.style.italic, underline: q.style.underline };
+                    let styled = StyledText::uniform(text, base);
                     let c = self.text_block(&q.style, &styled, inner_h, s, 1.0);
                     let auto = q.style.size_pt.is_none().then(|| (q.style.clone(), styled));
                     (Ok(c), auto)
@@ -386,17 +387,24 @@ impl Renderer {
     /// Multi-line text, auto-fit to `h` unless a size is set. `scale` (< 1.0) shrinks auto-sized
     /// text to fit a fixed label length while keeping aspect ratio and vertical centering.
     fn text_block(&mut self, t: &TextBlock, styled: &StyledText, h: usize, s: usize, scale: f32) -> Canvas {
-        let has_bold = styled.bold.iter().any(|&b| b);
-        let has_reg = styled.bold.iter().any(|&b| !b);
-        let (asc, desc) = match (has_reg, has_bold) {
-            (true, true) => {
-                let (ra, rd) = self.font_metrics(&t.font, false, t.italic);
-                let (ba, bd) = self.font_metrics(&t.font, true, t.italic);
-                (ra.max(ba), rd.max(bd))
+        let mut seen = [false; 4]; // (bold, italic) bitmask
+        for st in &styled.style {
+            seen[(usize::from(st.bold) << 1) | usize::from(st.italic)] = true;
+        }
+        let (mut asc, mut desc) = (0.0f32, 0.0f32);
+        let mut any_seen = false;
+        for (bits, &present) in seen.iter().enumerate() {
+            if present {
+                let (a, d) = self.font_metrics(&t.font, (bits & 2) != 0, (bits & 1) != 0);
+                asc = asc.max(a);
+                desc = desc.max(d);
+                any_seen = true;
             }
-            (_, true) => self.font_metrics(&t.font, true, t.italic),
-            _ => self.font_metrics(&t.font, false, t.italic),
-        };
+        }
+        if !any_seen {
+            (asc, desc) = self.font_metrics(&t.font, t.bold, t.italic);
+        }
+        let any_italic = seen[1] || seen[3];
         let em_box = asc + desc;
         // Ignore stray blank lines at the ends and trailing spaces (they shrink/offset auto-fit).
         let mut raw = StyledStr::from_styled(styled).split_lines();
@@ -407,10 +415,9 @@ impl Renderer {
             raw.remove(0);
         }
         let spacing = t.line_spacing.clamp(0.5, 3.0);
-        let a_reg = attrs(&t.font, false, t.italic);
-        let a_bold = attrs(&t.font, true, t.italic);
+        let font = t.font.as_str();
         let lines: Vec<StyledLine> = if t.wrap != TextWrap::None {
-            self.wrap_paragraphs(&raw, t, &a_reg, &a_bold, em_box, spacing, h, s)
+            self.wrap_paragraphs(&raw, t, font, any_italic, em_box, spacing, h, s)
         } else {
             raw.iter().map(|l| l.to_styled_line()).collect()
         };
@@ -419,11 +426,11 @@ impl Renderer {
             Some(pt) => pt.max(1.0) * 180.0 * s as f32 / 72.0,
             None => (h as f32 / (em_box * (1.0 + (n - 1.0) * spacing)) * scale).max(1.0),
         };
-        let style = LineStyle { underline: t.underline, align: t.align, spacing, italic: t.italic };
+        let style = LineStyle { align: t.align, spacing, italic: any_italic };
         if t.rotation != super::Rotation::R0 {
-            return self.turned_lines(t, &lines, &a_reg, &a_bold, style, size, (asc, desc), h, s, scale);
+            return self.turned_lines(t, &lines, font, style, size, (asc, desc), h, s, scale);
         }
-        self.draw_lines(&lines, &a_reg, &a_bold, style, size, (asc, desc), h, s)
+        self.draw_lines(&lines, font, style, size, (asc, desc), h, s)
     }
 
     /// Automatic line wrapping for `TextWrap::Lines` and `TextWrap::MaxWidthMm`.
@@ -433,24 +440,25 @@ impl Renderer {
         &mut self,
         raw: &[StyledStr<'_>],
         t: &TextBlock,
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
+        any_italic: bool,
         em_box: f32,
         spacing: f32,
         h: usize,
         s: usize,
     ) -> Vec<StyledLine> {
-        let sp_w = self.space_unit_w(if t.bold { a_bold } else { a_reg });
+        let base_a = attrs(font, t.bold, t.italic);
+        let sp_w = self.space_unit_w(&base_a);
         match t.wrap {
             TextWrap::None => raw.iter().map(|l| l.to_styled_line()).collect(),
-            TextWrap::Lines(target) => self.wrap_to_line_count(raw, target as usize, a_reg, a_bold, sp_w),
+            TextWrap::Lines(target) => self.wrap_to_line_count(raw, target as usize, font, sp_w),
             TextWrap::MaxWidthMm(max_mm) => {
                 if !max_mm.is_finite() {
                     return raw.iter().map(|l| l.to_styled_line()).collect();
                 }
                 let max_mm = max_mm.clamp(5.0, 500.0);
                 let sideways = t.rotation.quarters() % 2 == 1;
-                let overhang_factor = if t.italic { 0.15 } else { 0.0 };
+                let overhang_factor = if any_italic { 0.15 } else { 0.0 };
                 let max_px = max_mm * dpmm(s);
 
                 if let Some(pt) = t.size_pt {
@@ -459,7 +467,7 @@ impl Renderer {
                     let max_u = ((limit_px - s as f32) / size - overhang_factor).max(0.5);
                     let mut out = Vec::new();
                     for &p in raw {
-                        let (lines, _) = self.wrap_para_max_width(p, max_u, a_reg, a_bold, sp_w);
+                        let (lines, _) = self.wrap_para_max_width(p, max_u, font, sp_w);
                         out.extend(lines);
                     }
                     return out;
@@ -480,7 +488,7 @@ impl Renderer {
                     let mut cand = Vec::new();
                     let mut widest = 0.0f32;
                     for &p in raw {
-                        let (plines, pw) = self.wrap_para_max_width(p, max_u, a_reg, a_bold, sp_w);
+                        let (plines, pw) = self.wrap_para_max_width(p, max_u, font, sp_w);
                         widest = widest.max(pw);
                         cand.extend(plines);
                     }
@@ -489,7 +497,7 @@ impl Renderer {
                         // lines would enlarge the auto-fit font and exceed `max_mm` — balance into
                         // `total_n` lines so the rendered size matches `size_n`.
                         if cand.len() < total_n {
-                            let balanced = self.wrap_to_line_count(raw, total_n, a_reg, a_bold, sp_w);
+                            let balanced = self.wrap_to_line_count(raw, total_n, font, sp_w);
                             if balanced.len() == total_n {
                                 return balanced;
                             }
@@ -508,8 +516,7 @@ impl Renderer {
         &mut self,
         raw: &[StyledStr<'_>],
         target: usize,
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
         sp_w: f32,
     ) -> Vec<StyledLine> {
         let target = target.clamp(1, MAX_WRAP_LINES);
@@ -519,7 +526,7 @@ impl Renderer {
         let mut alloc = vec![1usize; raw.len()];
         let mut splits: Vec<(Vec<StyledLine>, f32)> = raw
             .iter()
-            .map(|&p| (vec![p.to_styled_line()], self.measure_styled_w(p, a_reg, a_bold)))
+            .map(|&p| (vec![p.to_styled_line()], self.measure_styled_w(p, font)))
             .collect();
         let mut exhausted = vec![false; raw.len()];
         let mut total_lines: usize = splits.iter().map(|(v, _)| v.len()).sum();
@@ -533,7 +540,7 @@ impl Renderer {
                 .map(|(i, _)| i);
             let Some(i) = best_i else { break };
             let next_m = alloc[i] + 1;
-            let (cand, w) = self.wrap_para_lines(raw[i], next_m, a_reg, a_bold, sp_w);
+            let (cand, w) = self.wrap_para_lines(raw[i], next_m, font, sp_w);
             if cand.len() > splits[i].0.len() {
                 total_lines += cand.len() - splits[i].0.len();
                 alloc[i] = next_m;
@@ -550,19 +557,18 @@ impl Renderer {
         &mut self,
         p: StyledStr<'_>,
         m: usize,
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
         sp_w: f32,
     ) -> (Vec<StyledLine>, f32) {
         let p = p.trim();
         if p.text.is_empty() || m <= 1 {
-            return (vec![p.to_styled_line()], self.measure_styled_w(p, a_reg, a_bold));
+            return (vec![p.to_styled_line()], self.measure_styled_w(p, font));
         }
         let words = p.split_whitespace();
         if words.is_empty() {
             return (vec![StyledLine::empty()], 0.0);
         }
-        let word_ws: Vec<f32> = words.iter().map(|&w| self.measure_styled_w(w, a_reg, a_bold)).collect();
+        let word_ws: Vec<f32> = words.iter().map(|&w| self.measure_styled_w(w, font)).collect();
         let total_w: f32 = word_ws.iter().sum::<f32>() + sp_w * words.len().saturating_sub(1) as f32;
         let ideal = total_w / m as f32;
 
@@ -574,7 +580,7 @@ impl Renderer {
                 let pieces = word.split_delims();
                 if pieces.len() > 1 {
                     for (pi, piece) in pieces.into_iter().enumerate() {
-                        let pw = self.measure_styled_w(piece, a_reg, a_bold);
+                        let pw = self.measure_styled_w(piece, font);
                         tokens.push(WrapToken { s: piece, space_before: sb && pi == 0, w: pw });
                     }
                     continue;
@@ -588,7 +594,7 @@ impl Renderer {
         let need_more = tokens.len() < m;
         let mut expanded: Vec<WrapToken<'_>> = Vec::with_capacity(tokens.len());
         for tok in tokens {
-            let chars = tok.s.bold.len();
+            let chars = tok.s.style.len();
             if chars >= min_hard_split_chars && (need_more || tok.w > ideal * 1.15) {
                 let target_chunks = if need_more {
                     m.min(chars / 3).max(2)
@@ -596,7 +602,7 @@ impl Renderer {
                     (tok.w / ideal.max(0.1)).ceil().clamp(2.0, m as f32) as usize
                 };
                 for (ci, chunk) in tok.s.split_chars_equal(target_chunks).into_iter().enumerate() {
-                    let cw = self.measure_styled_w(chunk, a_reg, a_bold);
+                    let cw = self.measure_styled_w(chunk, font);
                     expanded.push(WrapToken { s: chunk, space_before: tok.space_before && ci == 0, w: cw });
                 }
             } else {
@@ -611,15 +617,14 @@ impl Renderer {
         &mut self,
         p: StyledStr<'_>,
         max_u: f32,
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
         sp_w: f32,
     ) -> (Vec<StyledLine>, f32) {
         let p = p.trim();
         if p.text.is_empty() {
             return (vec![StyledLine::empty()], 0.0);
         }
-        let whole_w = self.measure_styled_w(p, a_reg, a_bold);
+        let whole_w = self.measure_styled_w(p, font);
         if whole_w <= max_u {
             return (vec![p.to_styled_line()], whole_w);
         }
@@ -627,7 +632,7 @@ impl Renderer {
         let mut tokens: Vec<WrapToken<'_>> = Vec::with_capacity(words.len());
         for (idx, word) in words.into_iter().enumerate() {
             let sb = idx > 0;
-            let ww = self.measure_styled_w(word, a_reg, a_bold);
+            let ww = self.measure_styled_w(word, font);
             if ww <= max_u {
                 tokens.push(WrapToken { s: word, space_before: sb, w: ww });
                 continue;
@@ -635,11 +640,11 @@ impl Renderer {
             let pieces = word.split_delims();
             for (pi, piece) in pieces.into_iter().enumerate() {
                 let psb = sb && pi == 0;
-                let pw = self.measure_styled_w(piece, a_reg, a_bold);
-                if pw <= max_u || piece.bold.len() <= 1 {
+                let pw = self.measure_styled_w(piece, font);
+                if pw <= max_u || piece.style.len() <= 1 {
                     tokens.push(WrapToken { s: piece, space_before: psb, w: pw });
                 } else {
-                    for (ci, (chunk, cw)) in self.split_chars_to_width(piece, max_u, a_reg, a_bold).into_iter().enumerate() {
+                    for (ci, (chunk, cw)) in self.split_chars_to_width(piece, max_u, font).into_iter().enumerate() {
                         tokens.push(WrapToken { s: chunk, space_before: psb && ci == 0, w: cw });
                     }
                 }
@@ -654,14 +659,13 @@ impl Renderer {
         &mut self,
         s: StyledStr<'a>,
         max_u: f32,
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
     ) -> Vec<(StyledStr<'a>, f32)> {
         let mut out = Vec::new();
         let mut stack = vec![s];
         while let Some(part) = stack.pop() {
-            let w = self.measure_styled_w(part, a_reg, a_bold);
-            let chars = part.bold.len();
+            let w = self.measure_styled_w(part, font);
+            let chars = part.style.len();
             if w <= max_u || chars <= 1 {
                 out.push((part, w));
             } else {
@@ -693,7 +697,7 @@ impl Renderer {
         buf.layout_runs().next().map(|r| r.line_w / REF).unwrap_or(0.0)
     }
 
-    fn measure_styled_w(&mut self, s: StyledStr<'_>, a_reg: &Attrs, a_bold: &Attrs) -> f32 {
+    fn measure_styled_w(&mut self, s: StyledStr<'_>, font: &str) -> f32 {
         const REF: f32 = 100.0;
         if s.text.is_empty() {
             return 0.0;
@@ -701,7 +705,7 @@ impl Renderer {
         let mut buf = Buffer::new(&mut self.fs, Metrics::new(REF, REF));
         buf.set_wrap(Wrap::None);
         buf.set_size(None, None);
-        set_styled_buffer(&mut buf, &s.to_styled_line(), a_reg, a_bold);
+        set_styled_buffer(&mut buf, &s.to_styled_line(), font);
         buf.shape_until_scroll(&mut self.fs, false);
         buf.layout_runs().next().map(|r| r.line_w / REF).unwrap_or(0.0)
     }
@@ -714,8 +718,7 @@ impl Renderer {
         &mut self,
         t: &TextBlock,
         lines: &[StyledLine],
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
         st: LineStyle,
         size: f32,
         (asc, desc): (f32, f32),
@@ -725,12 +728,12 @@ impl Renderer {
     ) -> Canvas {
         let q = t.rotation.quarters();
         if q % 2 == 0 {
-            return turn(&self.draw_lines(lines, a_reg, a_bold, st, size, (asc, desc), h, s), q, h, s);
+            return turn(&self.draw_lines(lines, font, st, size, (asc, desc), h, s), q, h, s);
         }
         let mut size = size;
         if t.size_pt.is_none() {
             // draw_lines' buffer is max_w + italic overhang + s wide, rounded up to a dot.
-            let unit_w = self.max_line_w(lines, a_reg, a_bold) + if t.italic { 0.15 } else { 0.0 };
+            let unit_w = self.max_line_w(lines, font) + if st.italic { 0.15 } else { 0.0 };
             if unit_w <= 0.0 {
                 return Canvas::new(0, h);
             }
@@ -739,7 +742,7 @@ impl Renderer {
         let n = lines.len() as f32;
         loop {
             let stack = snap((asc + desc) * size * (1.0 + (n - 1.0) * st.spacing), s).max(s);
-            let c = self.draw_lines(lines, a_reg, a_bold, st, size, (asc, desc), stack, s);
+            let c = self.draw_lines(lines, font, st, size, (asc, desc), stack, s);
             // Auto-fit never crops: shrink again should the drawn line come out longer than h.
             if t.size_pt.is_some() || c.w <= h || size < 1.0 {
                 return turn(&c, q, h, s);
@@ -749,14 +752,14 @@ impl Renderer {
     }
 
     /// Widest line at a 1 px font size (advances scale linearly with the size).
-    fn max_line_w(&mut self, lines: &[StyledLine], a_reg: &Attrs, a_bold: &Attrs) -> f32 {
+    fn max_line_w(&mut self, lines: &[StyledLine], font: &str) -> f32 {
         const REF: f32 = 100.0;
         let mut max_w = 0f32;
         for line in lines {
             let mut buf = Buffer::new(&mut self.fs, Metrics::new(REF, REF));
             buf.set_wrap(Wrap::None);
             buf.set_size(None, None);
-            set_styled_buffer(&mut buf, line, a_reg, a_bold);
+            set_styled_buffer(&mut buf, line, font);
             buf.shape_until_scroll(&mut self.fs, false);
             if let Some(r) = buf.layout_runs().next() {
                 max_w = max_w.max(r.line_w);
@@ -769,8 +772,7 @@ impl Renderer {
     fn draw_lines(
         &mut self,
         lines: &[StyledLine],
-        a_reg: &Attrs,
-        a_bold: &Attrs,
+        font: &str,
         st: LineStyle,
         size: f32,
         (asc, desc): (f32, f32),
@@ -781,8 +783,6 @@ impl Renderer {
         let line_h = em_box * size * st.spacing;
         let block_h = em_box * size + (lines.len() as f32 - 1.0) * line_h;
         let y0 = (h as f32 - block_h) / 2.0;
-        let a_reg = if st.underline { a_reg.clone().underline(UnderlineStyle::Single) } else { a_reg.clone() };
-        let a_bold = if st.underline { a_bold.clone().underline(UnderlineStyle::Single) } else { a_bold.clone() };
 
         let mut shaped = Vec::with_capacity(lines.len());
         let mut max_w = 0f32;
@@ -790,7 +790,7 @@ impl Renderer {
             let mut buf = Buffer::new(&mut self.fs, Metrics::new(size, em_box * size));
             buf.set_wrap(Wrap::None);
             buf.set_size(None, None);
-            set_styled_buffer(&mut buf, line, &a_reg, &a_bold);
+            set_styled_buffer(&mut buf, line, font);
             buf.shape_until_scroll(&mut self.fs, false);
             let (w, base) = buf
                 .layout_runs()
@@ -825,10 +825,8 @@ impl Renderer {
     fn caption(&mut self, text: &str, h: usize, s: usize) -> Canvas {
         let (asc, desc) = self.font_metrics("", false, false);
         let size = h as f32 / (asc + desc);
-        let st = LineStyle { underline: false, align: Align::Center, spacing: 1.0, italic: false };
-        let a_reg = attrs("", false, false);
-        let a_bold = attrs("", true, false);
-        self.draw_lines(&[StyledLine::plain(text, false)], &a_reg, &a_bold, st, size, (asc, desc), h, s)
+        let st = LineStyle { align: Align::Center, spacing: 1.0, italic: false };
+        self.draw_lines(&[StyledLine::plain(text, CharStyle::default())], "", st, size, (asc, desc), h, s)
     }
 
     fn qr_block(&mut self, q: &QrBlock, data: &str, h: usize, s: usize) -> Result<Canvas> {
@@ -1067,7 +1065,6 @@ fn gtin(data: &str, n: usize, name: &str) -> Result<String> {
 
 #[derive(Clone, Copy)]
 struct LineStyle {
-    underline: bool,
     align: Align,
     spacing: f32,
     italic: bool,
@@ -1193,17 +1190,17 @@ pub fn save_png(bm: &Bitmap, tape: &Tape, opts: &PageOpts, path: &std::path::Pat
 
 const MAX_WRAP_LINES: usize = 12;
 
-/// Borrowed slice of expanded text paired 1:1 with per-character bold flags.
+/// Borrowed slice of expanded text paired 1:1 with per-character style flags.
 #[derive(Clone, Copy)]
 struct StyledStr<'a> {
     text: &'a str,
-    bold: &'a [bool],
+    style: &'a [CharStyle],
 }
 
-/// Owned rendered line split into coalesced `(text, bold)` runs.
+/// Owned rendered line split into coalesced `(text, CharStyle)` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StyledLine {
-    runs: Vec<(String, bool)>,
+    runs: Vec<(String, CharStyle)>,
 }
 
 impl StyledLine {
@@ -1211,11 +1208,11 @@ impl StyledLine {
         Self { runs: Vec::new() }
     }
 
-    fn plain(text: &str, bold: bool) -> Self {
+    fn plain(text: &str, style: CharStyle) -> Self {
         if text.is_empty() {
             Self::empty()
         } else {
-            Self { runs: vec![(text.to_string(), bold)] }
+            Self { runs: vec![(text.to_string(), style)] }
         }
     }
 
@@ -1225,37 +1222,43 @@ impl StyledLine {
     }
 }
 
-fn styled_runs(s: StyledStr<'_>) -> Vec<(&str, bool)> {
+fn styled_runs(s: StyledStr<'_>) -> Vec<(&str, CharStyle)> {
     let mut out = Vec::new();
     let mut start_byte = 0usize;
-    let mut cur_bold: Option<bool> = None;
-    for ((byte_idx, _), &b) in s.text.char_indices().zip(s.bold.iter()) {
-        match cur_bold {
-            Some(cb) if cb == b => {}
-            Some(cb) => {
-                out.push((&s.text[start_byte..byte_idx], cb));
+    let mut cur_st: Option<CharStyle> = None;
+    for ((byte_idx, _), &st) in s.text.char_indices().zip(s.style.iter()) {
+        match cur_st {
+            Some(c) if c == st => {}
+            Some(c) => {
+                out.push((&s.text[start_byte..byte_idx], c));
                 start_byte = byte_idx;
-                cur_bold = Some(b);
+                cur_st = Some(st);
             }
             None => {
                 start_byte = byte_idx;
-                cur_bold = Some(b);
+                cur_st = Some(st);
             }
         }
     }
-    if let Some(cb) = cur_bold {
-        out.push((&s.text[start_byte..], cb));
+    if let Some(c) = cur_st {
+        out.push((&s.text[start_byte..], c));
     }
     out
 }
 
-fn set_styled_buffer(buf: &mut Buffer, line: &StyledLine, a_reg: &Attrs, a_bold: &Attrs) {
+fn attrs_for<'a>(font: &'a str, st: CharStyle) -> Attrs<'a> {
+    let a = attrs(font, st.bold, st.italic);
+    if st.underline { a.underline(UnderlineStyle::Single) } else { a }
+}
+
+fn set_styled_buffer(buf: &mut Buffer, line: &StyledLine, font: &str) {
+    let base = attrs(font, false, false);
     match line.runs.as_slice() {
-        [] => buf.set_text("", a_reg, Shaping::Advanced, None),
-        [(s, b)] => buf.set_text(s, if *b { a_bold } else { a_reg }, Shaping::Advanced, None),
+        [] => buf.set_text("", &base, Shaping::Advanced, None),
+        [(s, st)] => buf.set_text(s, &attrs_for(font, *st), Shaping::Advanced, None),
         runs => buf.set_rich_text(
-            runs.iter().map(|(s, b)| (s.as_str(), if *b { a_bold.clone() } else { a_reg.clone() })),
-            a_reg,
+            runs.iter().map(|(s, st)| (s.as_str(), attrs_for(font, *st))),
+            &base,
             Shaping::Advanced,
             None,
         ),
@@ -1264,18 +1267,18 @@ fn set_styled_buffer(buf: &mut Buffer, line: &StyledLine, a_reg: &Attrs, a_bold:
 
 impl<'a> StyledStr<'a> {
     fn from_styled(s: &'a StyledText) -> Self {
-        Self { text: &s.text, bold: &s.bold }
+        Self { text: &s.text, style: &s.style }
     }
 
     fn to_styled_line(self) -> StyledLine {
-        let runs = styled_runs(self).into_iter().map(|(s, b)| (s.to_string(), b)).collect();
+        let runs = styled_runs(self).into_iter().map(|(s, st)| (s.to_string(), st)).collect();
         StyledLine { runs }
     }
 
     fn trim_end(self) -> Self {
         let trimmed = self.text.trim_end();
         let n = trimmed.chars().count();
-        Self { text: trimmed, bold: &self.bold[..n.min(self.bold.len())] }
+        Self { text: trimmed, style: &self.style[..n.min(self.style.len())] }
     }
 
     fn trim(self) -> Self {
@@ -1283,8 +1286,8 @@ impl<'a> StyledStr<'a> {
         let lead = self.text.chars().count() - start_trimmed.chars().count();
         let trimmed = start_trimmed.trim_end();
         let n = trimmed.chars().count();
-        let end = (lead + n).min(self.bold.len());
-        Self { text: trimmed, bold: &self.bold[lead.min(end)..end] }
+        let end = (lead + n).min(self.style.len());
+        Self { text: trimmed, style: &self.style[lead.min(end)..end] }
     }
 
     fn split_lines(self) -> Vec<StyledStr<'a>> {
@@ -1296,7 +1299,7 @@ impl<'a> StyledStr<'a> {
             if c == '\n' {
                 let seg = StyledStr {
                     text: &self.text[byte_start..byte_idx],
-                    bold: &self.bold[char_start..char_idx.min(self.bold.len())],
+                    style: &self.style[char_start..char_idx.min(self.style.len())],
                 };
                 out.push(seg.trim_end());
                 byte_start = byte_idx + 1;
@@ -1306,7 +1309,7 @@ impl<'a> StyledStr<'a> {
         }
         let seg = StyledStr {
             text: &self.text[byte_start..],
-            bold: &self.bold[char_start.min(self.bold.len())..],
+            style: &self.style[char_start.min(self.style.len())..],
         };
         out.push(seg.trim_end());
         out
@@ -1321,7 +1324,7 @@ impl<'a> StyledStr<'a> {
                 if let Some((bs, cs)) = word_start.take() {
                     out.push(StyledStr {
                         text: &self.text[bs..byte_idx],
-                        bold: &self.bold[cs..char_idx.min(self.bold.len())],
+                        style: &self.style[cs..char_idx.min(self.style.len())],
                     });
                 }
             } else if word_start.is_none() {
@@ -1332,7 +1335,7 @@ impl<'a> StyledStr<'a> {
         if let Some((bs, cs)) = word_start {
             out.push(StyledStr {
                 text: &self.text[bs..],
-                bold: &self.bold[cs.min(self.bold.len())..],
+                style: &self.style[cs.min(self.style.len())..],
             });
         }
         out
@@ -1363,7 +1366,7 @@ impl<'a> StyledStr<'a> {
                     if b_end < self.text.len() {
                         out.push(StyledStr {
                             text: &self.text[b_start..b_end],
-                            bold: &self.bold[c_start..c_end.min(self.bold.len())],
+                            style: &self.style[c_start..c_end.min(self.style.len())],
                         });
                         b_start = b_end;
                         c_start = c_end;
@@ -1377,7 +1380,7 @@ impl<'a> StyledStr<'a> {
         if b_start < self.text.len() {
             out.push(StyledStr {
                 text: &self.text[b_start..],
-                bold: &self.bold[c_start.min(self.bold.len())..],
+                style: &self.style[c_start.min(self.style.len())..],
             });
         }
         out
@@ -1400,7 +1403,7 @@ impl<'a> StyledStr<'a> {
                 let b1 = if c1 < n { offsets[c1] } else { self.text.len() };
                 out.push(StyledStr {
                     text: &self.text[b0..b1],
-                    bold: &self.bold[c0.min(self.bold.len())..c1.min(self.bold.len())],
+                    style: &self.style[c0.min(self.style.len())..c1.min(self.style.len())],
                 });
             }
         }
@@ -1421,26 +1424,32 @@ fn is_wrap_delim(c: char) -> bool {
 }
 
 fn join_tokens(tokens: &[WrapToken<'_>]) -> StyledLine {
-    fn push_run(runs: &mut Vec<(String, bool)>, s: &str, bold: bool) {
+    fn push_run(runs: &mut Vec<(String, CharStyle)>, s: &str, st: CharStyle) {
         if s.is_empty() {
             return;
         }
         if let Some(last) = runs.last_mut()
-            && last.1 == bold
+            && last.1 == st
         {
             last.0.push_str(s);
         } else {
-            runs.push((s.to_string(), bold));
+            runs.push((s.to_string(), st));
         }
     }
-    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut runs: Vec<(String, CharStyle)> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         if i > 0 && t.space_before {
-            let sp_bold = runs.last().is_some_and(|(_, b)| *b) && t.s.bold.first().copied().unwrap_or(false);
-            push_run(&mut runs, " ", sp_bold);
+            let prev = runs.last().map(|(_, s)| *s).unwrap_or_default();
+            let next = t.s.style.first().copied().unwrap_or_default();
+            let sp_st = CharStyle {
+                bold: prev.bold && next.bold,
+                italic: prev.italic && next.italic,
+                underline: prev.underline && next.underline,
+            };
+            push_run(&mut runs, " ", sp_st);
         }
-        for (seg, b) in styled_runs(t.s) {
-            push_run(&mut runs, seg, b);
+        for (seg, st) in styled_runs(t.s) {
+            push_run(&mut runs, seg, st);
         }
     }
     StyledLine { runs }
@@ -2140,12 +2149,11 @@ mod tests {
     fn text_wrap_lines_balances_words_delimiters_and_paragraphs() {
         let mut r = Renderer::new();
         let a_reg = attrs("", false, false);
-        let a_bold = attrs("", true, false);
         let sp_w = r.space_unit_w(&a_reg);
         let wrap_plain = |r: &mut Renderer, paras: &[&str], target: usize| -> Vec<String> {
-            let owned: Vec<StyledText> = paras.iter().map(|s| StyledText::uniform((*s).into(), false)).collect();
+            let owned: Vec<StyledText> = paras.iter().map(|s| StyledText::uniform((*s).into(), CharStyle::default())).collect();
             let slices: Vec<StyledStr<'_>> = owned.iter().map(StyledStr::from_styled).collect();
-            r.wrap_to_line_count(&slices, target, &a_reg, &a_bold, sp_w)
+            r.wrap_to_line_count(&slices, target, "", sp_w)
                 .into_iter()
                 .map(|l| l.as_plain())
                 .collect()
@@ -2185,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_bold_renders_mixed_weights_and_survives_wrapping() {
+    fn inline_styles_render_mixed_runs_and_survive_wrapping() {
         let mut r = Renderer::new();
         let tape = Tape::tze(12).unwrap();
         let opts = PageOpts::default();
@@ -2195,7 +2203,7 @@ mod tests {
             blocks: vec![Block::Text(TextBlock { text: text.into(), size_pt: Some(10.0), ..Default::default() })],
             ..Default::default()
         };
-        let mixed = Label {
+        let mixed_bold = Label {
             blocks: vec![Block::Text(TextBlock {
                 text: text.into(),
                 size_pt: Some(10.0),
@@ -2204,8 +2212,30 @@ mod tests {
             })],
             ..Default::default()
         };
+        let mixed_ul = Label {
+            blocks: vec![Block::Text(TextBlock {
+                text: text.into(),
+                size_pt: Some(10.0),
+                underline_spans: vec![(0, 8)],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let mixed_it = Label {
+            blocks: vec![Block::Text(TextBlock {
+                text: text.into(),
+                size_pt: Some(10.0),
+                italic_spans: vec![(11, 24)],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
         let all_bold = Label {
             blocks: vec![Block::Text(TextBlock { text: text.into(), size_pt: Some(10.0), bold: true, ..Default::default() })],
+            ..Default::default()
+        };
+        let all_ul = Label {
+            blocks: vec![Block::Text(TextBlock { text: text.into(), size_pt: Some(10.0), underline: true, ..Default::default() })],
             ..Default::default()
         };
 
@@ -2218,19 +2248,30 @@ mod tests {
                 .sum()
         };
         let i_reg = ink(&reg);
-        let i_mix = ink(&mixed);
-        let i_bold = ink(&all_bold);
-        assert!(i_reg < i_mix && i_mix < i_bold, "mixed bold ink {i_mix} should sit strictly between regular {i_reg} and all-bold {i_bold}");
+        let i_mix_b = ink(&mixed_bold);
+        let i_all_b = ink(&all_bold);
+        let i_mix_u = ink(&mixed_ul);
+        let i_all_u = ink(&all_ul);
+        assert!(i_reg < i_mix_b && i_mix_b < i_all_b, "mixed bold ink {i_mix_b} should sit between {i_reg} and {i_all_b}");
+        assert!(i_reg < i_mix_u && i_mix_u < i_all_u, "mixed underline ink {i_mix_u} should sit between {i_reg} and {i_all_u}");
+        let c_reg = r.render_canvas(&reg, &tape, &Vars::default(), &opts, SS).canvas;
+        let c_it = r.render_canvas(&mixed_it, &tape, &Vars::default(), &opts, SS).canvas;
+        assert_ne!(c_reg.px, c_it.px, "inline italic run should visibly alter rendered glyphs");
 
-        // Wrapping preserves bold runs across line breaks.
-        let st = expand_styled(text, false, &[(0, 8)], &Vars::default());
-        let a_reg = attrs("", false, false);
-        let a_bold = attrs("", true, false);
-        let sp_w = r.space_unit_w(&a_reg);
-        let wrapped = r.wrap_to_line_count(&[StyledStr::from_styled(&st)], 2, &a_reg, &a_bold, sp_w);
+        // Wrapping preserves bold, italic, and underline runs across line breaks.
+        let tb = TextBlock {
+            text: text.into(),
+            bold_spans: vec![(0, 8)],
+            underline_spans: vec![(0, 8)],
+            italic_spans: vec![(11, 24)],
+            ..Default::default()
+        };
+        let st = expand_styled(&tb, &Vars::default());
+        let sp_w = r.space_unit_w(&attrs("", false, false));
+        let wrapped = r.wrap_to_line_count(&[StyledStr::from_styled(&st)], 2, "", sp_w);
         assert_eq!(wrapped.len(), 2);
-        assert!(wrapped[0].runs.iter().any(|(s, b)| *b && s.contains("Sample")));
-        assert!(wrapped[1].runs.iter().all(|(_, b)| !*b));
+        assert!(wrapped[0].runs.iter().any(|(s, st)| st.bold && st.underline && !st.italic && s.contains("Sample")));
+        assert!(wrapped[1].runs.iter().any(|(s, st)| st.italic && !st.bold && !st.underline && s.contains("Control")));
     }
 
     #[test]
