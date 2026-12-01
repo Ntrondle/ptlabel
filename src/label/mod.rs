@@ -41,6 +41,19 @@ impl Rotation {
     }
 }
 
+/// Automatic line wrapping for a [`TextBlock`], keeping long values (such as spreadsheet
+/// row names) compact instead of stretching into one huge line.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum TextWrap {
+    /// Keep explicit line breaks only.
+    #[default]
+    None,
+    /// Balance text across up to `n` lines of roughly equal width (`2..=12`).
+    Lines(u8),
+    /// Wrap text so lines stay within this width in millimetres.
+    MaxWidthMm(f32),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextBlock {
@@ -58,6 +71,9 @@ pub struct TextBlock {
     /// Missing in files saved before rotation existed: upright.
     #[serde(default)]
     pub rotation: Rotation,
+    /// Automatic line wrapping; missing in older files: off.
+    #[serde(default)]
+    pub wrap: TextWrap,
 }
 
 impl Default for TextBlock {
@@ -72,6 +88,7 @@ impl Default for TextBlock {
             align: Align::Center,
             line_spacing: 1.0,
             rotation: Rotation::R0,
+            wrap: TextWrap::None,
         }
     }
 }
@@ -439,11 +456,14 @@ mod tests {
     fn rotation_is_optional_in_files() {
         let t: TextBlock = serde_json::from_str(r#"{"text": "A", "bold": true, "align": "Left"}"#).unwrap();
         assert_eq!(t.rotation, Rotation::R0);
+        assert_eq!(t.wrap, TextWrap::None);
         let l: Label = serde_json::from_str(include_str!("../../examples/asset-tag.ptlabel")).unwrap();
-        assert!(matches!(&l.blocks[1], Block::Text(t) if t.rotation == Rotation::R0 && t.bold));
-        let r = TextBlock { rotation: Rotation::R270, ..Default::default() };
-        let back: TextBlock = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-        assert_eq!(back, r);
+        assert!(matches!(&l.blocks[1], Block::Text(t) if t.rotation == Rotation::R0 && t.wrap == TextWrap::None && t.bold));
+        for wrap in [TextWrap::None, TextWrap::Lines(3), TextWrap::MaxWidthMm(35.0)] {
+            let r = TextBlock { rotation: Rotation::R270, wrap, ..Default::default() };
+            let back: TextBlock = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            assert_eq!(back, r);
+        }
         assert_eq!(Rotation::from_degrees(450), Some(Rotation::R90));
         assert_eq!(Rotation::from_degrees(45), None);
         assert_eq!(Rotation::R270.next(), Rotation::R0);

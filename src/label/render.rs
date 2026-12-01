@@ -3,7 +3,10 @@
 //! - print: s = 2 (360 dpi), reduced to a 1-bit 180x180 or 180x360 (high-res) bitmap;
 //! - preview: s = 4 (720 dpi), kept antialiased and tinted with the cassette colours.
 
-use super::{Align, BarKind, BarcodeBlock, Block, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock, TextBlock, Vars, expand};
+use super::{
+    Align, BarKind, BarcodeBlock, Block, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock,
+    TextBlock, TextWrap, Vars, expand,
+};
 use crate::proto::raster::{feed_dpmm, margin_dots, min_lines};
 use crate::proto::{Bitmap, PageOpts, Tape, media};
 use anyhow::{Result, anyhow, bail};
@@ -385,15 +388,21 @@ impl Renderer {
         let (asc, desc) = self.font_metrics(&t.font, t.bold, t.italic);
         let em_box = asc + desc;
         // Ignore stray blank lines at the ends and trailing spaces (they shrink/offset auto-fit).
-        let mut lines: Vec<&str> = text.split('\n').map(|l| l.trim_end()).collect();
-        while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
+        let mut raw: Vec<&str> = text.split('\n').map(|l| l.trim_end()).collect();
+        while raw.len() > 1 && raw.last().is_some_and(|l| l.is_empty()) {
+            raw.pop();
         }
-        while lines.len() > 1 && lines[0].is_empty() {
-            lines.remove(0);
+        while raw.len() > 1 && raw[0].is_empty() {
+            raw.remove(0);
         }
-        let n = lines.len() as f32;
         let spacing = t.line_spacing.clamp(0.5, 3.0);
+        let a = attrs(&t.font, t.bold, t.italic);
+        let wrapped = (t.wrap != TextWrap::None).then(|| self.wrap_paragraphs(&raw, t, &a, em_box, spacing, h, s));
+        let lines: Vec<&str> = match &wrapped {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => raw,
+        };
+        let n = lines.len() as f32;
         let size = match t.size_pt {
             Some(pt) => pt.max(1.0) * 180.0 * s as f32 / 72.0,
             None => (h as f32 / (em_box * (1.0 + (n - 1.0) * spacing)) * scale).max(1.0),
@@ -402,7 +411,246 @@ impl Renderer {
         if t.rotation != super::Rotation::R0 {
             return self.turned_lines(t, &lines, style, size, (asc, desc), h, s, scale);
         }
-        self.draw_lines(&lines, &attrs(&t.font, t.bold, t.italic), style, size, (asc, desc), h, s)
+        self.draw_lines(&lines, &a, style, size, (asc, desc), h, s)
+    }
+
+    /// Automatic line wrapping for `TextWrap::Lines` and `TextWrap::MaxWidthMm`.
+    /// Uses scale-invariant unit widths so preview and print always pick identical breaks.
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_paragraphs(
+        &mut self,
+        raw: &[&str],
+        t: &TextBlock,
+        a: &Attrs,
+        em_box: f32,
+        spacing: f32,
+        h: usize,
+        s: usize,
+    ) -> Vec<String> {
+        let sp_w = self.space_unit_w(a);
+        match t.wrap {
+            TextWrap::None => raw.iter().map(|l| (*l).to_string()).collect(),
+            TextWrap::Lines(target) => self.wrap_to_line_count(raw, target as usize, a, sp_w),
+            TextWrap::MaxWidthMm(max_mm) => {
+                if !max_mm.is_finite() {
+                    return raw.iter().map(|l| (*l).to_string()).collect();
+                }
+                let max_mm = max_mm.clamp(5.0, 500.0);
+                let sideways = t.rotation.quarters() % 2 == 1;
+                let overhang_factor = if t.italic { 0.15 } else { 0.0 };
+                let max_px = max_mm * dpmm(s);
+
+                if let Some(pt) = t.size_pt {
+                    let size = pt.max(1.0) * 180.0 * s as f32 / 72.0;
+                    let limit_px = if sideways { max_px.min(h as f32) } else { max_px };
+                    let max_u = ((limit_px - s as f32) / size - overhang_factor).max(0.5);
+                    let mut out = Vec::new();
+                    for &p in raw {
+                        let (lines, _) = self.wrap_para_max_width(p, max_u, a, sp_w);
+                        out.extend(lines);
+                    }
+                    return out;
+                }
+
+                // Sideways auto-size scales font size inversely with line width, so adding lines
+                // makes the block wider along the tape rather than narrower.
+                if sideways {
+                    return raw.iter().map(|l| (*l).to_string()).collect();
+                }
+
+                // Upright auto-size: find the fewest total lines whose auto-fit width stays <= max_mm.
+                let min_n = raw.len().max(1);
+                let mut last_lines: Vec<String> = raw.iter().map(|l| (*l).to_string()).collect();
+                for total_n in min_n..=MAX_WRAP_LINES {
+                    let size_n = (h as f32 / (em_box * (1.0 + (total_n as f32 - 1.0) * spacing))).max(1.0);
+                    let max_u = ((max_px - s as f32) / size_n - overhang_factor).max(0.5);
+                    let mut cand = Vec::new();
+                    let mut widest = 0.0f32;
+                    for &p in raw {
+                        let (plines, pw) = self.wrap_para_max_width(p, max_u, a, sp_w);
+                        widest = widest.max(pw);
+                        cand.extend(plines);
+                    }
+                    if cand.len() <= total_n && widest <= max_u * 1.01 {
+                        // If greedy needed fewer lines than `total_n` at `size_n`, rendering fewer
+                        // lines would enlarge the auto-fit font and exceed `max_mm` — balance into
+                        // `total_n` lines so the rendered size matches `size_n`.
+                        if cand.len() < total_n {
+                            let balanced = self.wrap_to_line_count(raw, total_n, a, sp_w);
+                            if balanced.len() == total_n {
+                                return balanced;
+                            }
+                        }
+                        return cand;
+                    }
+                    last_lines = cand;
+                }
+                last_lines
+            }
+        }
+    }
+
+    /// Distribute a total line budget across explicit paragraphs, always splitting the widest one.
+    fn wrap_to_line_count(&mut self, raw: &[&str], target: usize, a: &Attrs, sp_w: f32) -> Vec<String> {
+        let target = target.clamp(1, MAX_WRAP_LINES);
+        if target <= raw.len() {
+            return raw.iter().map(|l| (*l).to_string()).collect();
+        }
+        let mut alloc = vec![1usize; raw.len()];
+        let mut splits: Vec<(Vec<String>, f32)> = raw
+            .iter()
+            .map(|&p| (vec![p.to_string()], self.measure_unit_w(p, a)))
+            .collect();
+        let mut exhausted = vec![false; raw.len()];
+        let mut total_lines: usize = splits.iter().map(|(v, _)| v.len()).sum();
+
+        while total_lines < target {
+            let best_i = splits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !exhausted[*i] && alloc[*i] < MAX_WRAP_LINES)
+                .max_by(|(_, (_, wa)), (_, (_, wb))| wa.total_cmp(wb))
+                .map(|(i, _)| i);
+            let Some(i) = best_i else { break };
+            let next_m = alloc[i] + 1;
+            let (cand, w) = self.wrap_para_lines(raw[i], next_m, a, sp_w);
+            if cand.len() > splits[i].0.len() {
+                total_lines += cand.len() - splits[i].0.len();
+                alloc[i] = next_m;
+                splits[i] = (cand, w);
+            } else {
+                exhausted[i] = true;
+            }
+        }
+        splits.into_iter().flat_map(|(v, _)| v).collect()
+    }
+
+    /// Balance a single paragraph into up to `m` lines of roughly equal width.
+    fn wrap_para_lines(&mut self, p: &str, m: usize, a: &Attrs, sp_w: f32) -> (Vec<String>, f32) {
+        let p = p.trim();
+        if p.is_empty() || m <= 1 {
+            return (vec![p.to_string()], self.measure_unit_w(p, a));
+        }
+        let words: Vec<&str> = p.split_whitespace().collect();
+        if words.is_empty() {
+            return (vec![String::new()], 0.0);
+        }
+        let word_ws: Vec<f32> = words.iter().map(|w| self.measure_unit_w(w, a)).collect();
+        let total_w: f32 = word_ws.iter().sum::<f32>() + sp_w * words.len().saturating_sub(1) as f32;
+        let ideal = total_w / m as f32;
+
+        // Tier 1 (whitespace) + Tier 2 (delimiters inside words that are too wide or when few words exist).
+        let mut tokens: Vec<WrapToken<'_>> = Vec::with_capacity(words.len());
+        for (idx, (&word, &ww)) in words.iter().zip(&word_ws).enumerate() {
+            let sb = idx > 0;
+            if words.len() < m || ww > ideal * 0.95 {
+                let pieces = split_delims(word);
+                if pieces.len() > 1 {
+                    for (pi, piece) in pieces.into_iter().enumerate() {
+                        let pw = self.measure_unit_w(piece, a);
+                        tokens.push(WrapToken { text: piece, space_before: sb && pi == 0, w: pw });
+                    }
+                    continue;
+                }
+            }
+            tokens.push(WrapToken { text: word, space_before: sb, w: ww });
+        }
+
+        // Tier 3 (character split): only break long indivisible tokens so short words stay intact.
+        let min_hard_split_chars = (m * 5).max(10);
+        let need_more = tokens.len() < m;
+        let mut expanded: Vec<WrapToken<'_>> = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            let chars = tok.text.chars().count();
+            if chars >= min_hard_split_chars && (need_more || tok.w > ideal * 1.15) {
+                let target_chunks = if need_more {
+                    m.min(chars / 3).max(2)
+                } else {
+                    (tok.w / ideal.max(0.1)).ceil().clamp(2.0, m as f32) as usize
+                };
+                for (ci, chunk) in split_chars_equal(tok.text, target_chunks).into_iter().enumerate() {
+                    let cw = self.measure_unit_w(chunk, a);
+                    expanded.push(WrapToken { text: chunk, space_before: tok.space_before && ci == 0, w: cw });
+                }
+            } else {
+                expanded.push(tok);
+            }
+        }
+        pack_balanced(&expanded, sp_w, m)
+    }
+
+    /// Wrap a single paragraph so each line stays within `max_u` unit width, then balance line lengths.
+    fn wrap_para_max_width(&mut self, p: &str, max_u: f32, a: &Attrs, sp_w: f32) -> (Vec<String>, f32) {
+        let p = p.trim();
+        if p.is_empty() {
+            return (vec![String::new()], 0.0);
+        }
+        let whole_w = self.measure_unit_w(p, a);
+        if whole_w <= max_u {
+            return (vec![p.to_string()], whole_w);
+        }
+        let words: Vec<&str> = p.split_whitespace().collect();
+        let mut tokens: Vec<WrapToken<'_>> = Vec::with_capacity(words.len());
+        for (idx, word) in words.into_iter().enumerate() {
+            let sb = idx > 0;
+            let ww = self.measure_unit_w(word, a);
+            if ww <= max_u {
+                tokens.push(WrapToken { text: word, space_before: sb, w: ww });
+                continue;
+            }
+            let pieces = split_delims(word);
+            for (pi, piece) in pieces.into_iter().enumerate() {
+                let psb = sb && pi == 0;
+                let pw = self.measure_unit_w(piece, a);
+                if pw <= max_u || piece.chars().count() <= 1 {
+                    tokens.push(WrapToken { text: piece, space_before: psb, w: pw });
+                } else {
+                    for (ci, (chunk, cw)) in self.split_chars_to_width(piece, max_u, a).into_iter().enumerate() {
+                        tokens.push(WrapToken { text: chunk, space_before: psb && ci == 0, w: cw });
+                    }
+                }
+            }
+        }
+        let min_lines = greedy_line_count(&tokens, sp_w, max_u).clamp(1, MAX_WRAP_LINES);
+        pack_balanced(&tokens, sp_w, min_lines)
+    }
+
+    /// Split an indivisible token on char boundaries until every piece fits `max_u` (or is 1 char).
+    fn split_chars_to_width<'a>(&mut self, s: &'a str, max_u: f32, a: &Attrs) -> Vec<(&'a str, f32)> {
+        let mut out = Vec::new();
+        let mut stack = vec![s];
+        while let Some(part) = stack.pop() {
+            let w = self.measure_unit_w(part, a);
+            let chars = part.chars().count();
+            if w <= max_u || chars <= 1 {
+                out.push((part, w));
+            } else {
+                let k = (w / max_u.max(0.1)).ceil().clamp(2.0, chars as f32) as usize;
+                let chunks = split_chars_equal(part, k);
+                // Push in reverse so output stays left-to-right.
+                for c in chunks.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        out
+    }
+
+    fn space_unit_w(&mut self, a: &Attrs) -> f32 {
+        (self.measure_unit_w("a a", a) - self.measure_unit_w("aa", a)).max(0.2)
+    }
+
+    fn measure_unit_w(&mut self, s: &str, a: &Attrs) -> f32 {
+        const REF: f32 = 100.0;
+        if s.is_empty() {
+            return 0.0;
+        }
+        let mut buf = Buffer::new(&mut self.fs, Metrics::new(REF, REF));
+        buf.set_wrap(Wrap::None);
+        buf.set_size(None, None);
+        buf.set_text(s, a, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut self.fs, false);
+        buf.layout_runs().next().map(|r| r.line_w / REF).unwrap_or(0.0)
     }
 
     /// Rotated text: drawn upright into its own buffer, then turned. Sideways (90°/270°)
@@ -883,6 +1131,230 @@ pub fn save_png(bm: &Bitmap, tape: &Tape, opts: &PageOpts, path: &std::path::Pat
     let (w, h, rgba) = preview_rgba(bm, tape, opts);
     image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or_else(|| anyhow!("image"))?.save(path)?;
     Ok(())
+}
+
+const MAX_WRAP_LINES: usize = 12;
+
+struct WrapToken<'a> {
+    text: &'a str,
+    /// Prepend a single space when kept on the same line after the previous token.
+    space_before: bool,
+    /// Unit width (at 1 px font size).
+    w: f32,
+}
+
+fn is_wrap_delim(c: char) -> bool {
+    matches!(c, '_' | '-' | '/' | '\\' | ',' | ';' | ':' | '+' | '|')
+}
+
+/// Split a single whitespace-free word after runs of delimiter characters (keeping delimiters
+/// attached to the end of the preceding piece, and never producing empty or delimiter-only pieces).
+fn split_delims(word: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut seen_non_delim = false;
+    let mut it = word.char_indices().peekable();
+    while let Some((idx, c)) = it.next() {
+        if is_wrap_delim(c) {
+            if seen_non_delim {
+                let mut end = idx + c.len_utf8();
+                while let Some(&(nidx, nc)) = it.peek() {
+                    if is_wrap_delim(nc) {
+                        end = nidx + nc.len_utf8();
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                if end < word.len() {
+                    out.push(&word[start..end]);
+                    start = end;
+                    seen_non_delim = false;
+                }
+            }
+        } else {
+            seen_non_delim = true;
+        }
+    }
+    if start < word.len() {
+        out.push(&word[start..]);
+    }
+    out
+}
+
+/// Split `s` into `k` roughly equal character-count slices on valid UTF-8 boundaries.
+fn split_chars_equal(s: &str, k: usize) -> Vec<&str> {
+    let offsets: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let n = offsets.len();
+    let k = k.clamp(1, n.max(1));
+    if k <= 1 || n <= 1 {
+        return vec![s];
+    }
+    let mut out = Vec::with_capacity(k);
+    for idx in 0..k {
+        let c0 = idx * n / k;
+        let c1 = (idx + 1) * n / k;
+        if c0 < c1 {
+            let b0 = offsets[c0];
+            let b1 = if c1 < n { offsets[c1] } else { s.len() };
+            out.push(&s[b0..b1]);
+        }
+    }
+    out
+}
+
+fn join_tokens(tokens: &[WrapToken<'_>]) -> String {
+    let mut out = String::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if i > 0 && t.space_before {
+            out.push(' ');
+        }
+        out.push_str(t.text);
+    }
+    out
+}
+
+fn greedy_line_count(tokens: &[WrapToken<'_>], sp_w: f32, max_u: f32) -> usize {
+    if tokens.is_empty() {
+        return 1;
+    }
+    let mut lines = 1usize;
+    let mut cur_w = 0.0f32;
+    for (i, t) in tokens.iter().enumerate() {
+        if i == 0 || cur_w == 0.0 {
+            cur_w = t.w;
+        } else {
+            let add = t.w + if t.space_before { sp_w } else { 0.0 };
+            if cur_w + add <= max_u * 1.001 {
+                cur_w += add;
+            } else {
+                lines += 1;
+                cur_w = t.w;
+            }
+        }
+    }
+    lines
+}
+
+/// Pack `tokens` into `target_lines` lines minimizing the maximum line width first and line-length
+/// variance second. Falls back to O(n) greedy packing on very large token counts.
+fn pack_balanced(tokens: &[WrapToken<'_>], sp_w: f32, target_lines: usize) -> (Vec<String>, f32) {
+    let n = tokens.len();
+    if n == 0 {
+        return (vec![String::new()], 0.0);
+    }
+    let m = target_lines.clamp(1, n.min(MAX_WRAP_LINES));
+    let mut pref_w = vec![0.0f32; n + 1];
+    let mut pref_sp = vec![0usize; n + 1];
+    for i in 0..n {
+        pref_w[i + 1] = pref_w[i] + tokens[i].w;
+        pref_sp[i + 1] = pref_sp[i] + usize::from(tokens[i].space_before);
+    }
+    let line_w = |i: usize, j: usize| -> f32 {
+        (pref_w[j] - pref_w[i]) + (pref_sp[j] - pref_sp[i + 1]) as f32 * sp_w
+    };
+    let total_w = line_w(0, n);
+    if m == 1 {
+        return (vec![join_tokens(tokens)], total_w);
+    }
+
+    if n > 160 {
+        let ideal = total_w / m as f32;
+        let mut out = Vec::with_capacity(m);
+        let mut max_w = 0.0f32;
+        let mut start = 0usize;
+        for rem in (1..=m).rev() {
+            if rem == 1 {
+                max_w = max_w.max(line_w(start, n));
+                out.push(join_tokens(&tokens[start..n]));
+                break;
+            }
+            let max_end = n - (rem - 1);
+            let mut end = start + 1;
+            while end < max_end && line_w(start, end + 1) <= ideal {
+                end += 1;
+            }
+            if end < max_end && (line_w(start, end + 1) - ideal).abs() < (ideal - line_w(start, end)).abs() {
+                end += 1;
+            }
+            max_w = max_w.max(line_w(start, end));
+            out.push(join_tokens(&tokens[start..end]));
+            start = end;
+        }
+        return (out, max_w);
+    }
+
+    // Pass 1: exact minimum achievable maximum line width `best_max`.
+    let mut dp_max = vec![vec![f32::INFINITY; n + 1]; m + 1];
+    for j in 1..=n {
+        dp_max[1][j] = line_w(0, j);
+    }
+    for l in 2..=m {
+        for j in l..=n {
+            let mut best = f32::INFINITY;
+            for i in (l - 1)..j {
+                let cand = dp_max[l - 1][i].max(line_w(i, j));
+                if cand < best {
+                    best = cand;
+                }
+            }
+            dp_max[l][j] = best;
+        }
+    }
+    let best_max = dp_max[m][n];
+    let limit = best_max + 1e-3;
+    let ideal = total_w / m as f32;
+
+    // Pass 2: among all splits achieving `best_max`, minimize squared deviation from `ideal`.
+    let mut dp_var = vec![vec![f32::INFINITY; n + 1]; m + 1];
+    let mut prev = vec![vec![0usize; n + 1]; m + 1];
+    for j in 1..=n {
+        let w = line_w(0, j);
+        if w <= limit {
+            dp_var[1][j] = (w - ideal) * (w - ideal);
+            prev[1][j] = 0;
+        }
+    }
+    for l in 2..=m {
+        for j in l..=n {
+            let mut best_v = f32::INFINITY;
+            let mut best_i = l - 1;
+            for i in (l - 1)..j {
+                if !dp_var[l - 1][i].is_finite() {
+                    continue;
+                }
+                let w = line_w(i, j);
+                if w > limit {
+                    continue;
+                }
+                let v = dp_var[l - 1][i] + (w - ideal) * (w - ideal);
+                if v < best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            dp_var[l][j] = best_v;
+            prev[l][j] = best_i;
+        }
+    }
+
+    let mut ranges = Vec::with_capacity(m);
+    let mut cur = n;
+    for l in (1..=m).rev() {
+        let p = prev[l][cur];
+        ranges.push((p, cur));
+        cur = p;
+    }
+    ranges.reverse();
+    let mut max_w = 0.0f32;
+    let lines = ranges
+        .into_iter()
+        .map(|(a, b)| {
+            max_w = max_w.max(line_w(a, b));
+            join_tokens(&tokens[a..b])
+        })
+        .collect();
+    (lines, max_w)
 }
 
 #[cfg(test)]
@@ -1430,5 +1902,127 @@ mod tests {
         let dm = r.render_canvas(&dm_label, &tape, &Vars::default(), &opts, SS);
         assert_eq!(dm.block_rects.len(), 1);
         assert_eq!(dm.block_rects[0].w, dm.block_rects[0].h, "square Data Matrix rect should be exact square");
+    }
+
+    #[test]
+    fn text_wrap_lines_balances_words_delimiters_and_paragraphs() {
+        let mut r = Renderer::new();
+        let a = attrs("", false, false);
+        let sp_w = r.space_unit_w(&a);
+
+        // Multi-word lab sample name balances cleanly into 2 and 3 lines.
+        let sample = "B16-F10 Melanoma Control Group Day 14";
+        let two = r.wrap_to_line_count(&[sample], 2, &a, sp_w);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two.join(" "), sample);
+        assert!(r.measure_unit_w(&two[0], &a) < r.measure_unit_w(sample, &a) * 0.65);
+
+        let three = r.wrap_to_line_count(&[sample], 3, &a, sp_w);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three.join(" "), sample);
+
+        // Delimiter-separated identifier without spaces splits cleanly after `_`.
+        let id = "Mouse_04_Liver_RNA_Batch2_Rep1";
+        let split_id = r.wrap_to_line_count(&[id], 2, &a, sp_w);
+        assert_eq!(split_id.len(), 2);
+        assert_eq!(split_id.concat(), id);
+        assert!(split_id[0].ends_with('_'), "expected delimiter split, got {split_id:?}");
+
+        // Short single word stays intact instead of being chopped mid-word.
+        assert_eq!(r.wrap_to_line_count(&["Ctrl"], 2, &a, sp_w), vec!["Ctrl"]);
+
+        // Very long unspaced/no-delimiter ID falls back to balanced char split.
+        let long_id = "PTL20261201SAMPLE0042A";
+        let split_long = r.wrap_to_line_count(&[long_id], 2, &a, sp_w);
+        assert_eq!(split_long.len(), 2);
+        assert_eq!(split_long.concat(), long_id);
+
+        // Multi-paragraph text allocates extra lines to the widest paragraph only.
+        let multi = r.wrap_to_line_count(&[sample, "2026-12-01"], 3, &a, sp_w);
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[2], "2026-12-01");
+    }
+
+    #[test]
+    fn text_wrap_max_width_caps_rendered_length_and_matches_preview_and_print() {
+        let mut r = Renderer::new();
+        let tape = Tape::tze(12).unwrap();
+        let opts = PageOpts::default();
+        let long_name = "B16-F10 Melanoma Control Group Day 14 Replicate 3";
+
+        let unwrapped = Label {
+            blocks: vec![Block::Text(TextBlock { text: long_name.into(), ..Default::default() })],
+            ..Default::default()
+        };
+        let wrapped_2 = Label {
+            blocks: vec![Block::Text(TextBlock { text: long_name.into(), wrap: TextWrap::Lines(2), ..Default::default() })],
+            ..Default::default()
+        };
+        let wrapped_mm = Label {
+            blocks: vec![Block::Text(TextBlock { text: long_name.into(), wrap: TextWrap::MaxWidthMm(30.0), ..Default::default() })],
+            ..Default::default()
+        };
+        let wrapped_fixed_pt = Label {
+            blocks: vec![Block::Text(TextBlock {
+                text: long_name.into(),
+                size_pt: Some(8.0),
+                wrap: TextWrap::MaxWidthMm(25.0),
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+
+        let w_raw = r.render_canvas(&unwrapped, &tape, &Vars::default(), &opts, SS).canvas.w;
+        let w_2 = r.render_canvas(&wrapped_2, &tape, &Vars::default(), &opts, SS).canvas.w;
+        let c_mm_print = r.render_canvas(&wrapped_mm, &tape, &Vars::default(), &opts, SS).canvas;
+        let c_mm_prev = r.render_canvas(&wrapped_mm, &tape, &Vars::default(), &opts, PREVIEW_SCALE).canvas;
+        let c_pt = r.render_canvas(&wrapped_fixed_pt, &tape, &Vars::default(), &opts, SS).canvas;
+
+        assert!(w_2 < w_raw / 2, "2-line auto-size wrap should shrink length dramatically ({w_2} vs {w_raw})");
+        assert!(
+            c_mm_print.w as f32 / dpmm(SS) <= 32.0,
+            "MaxWidthMm(30) auto-size block should stay within ~30 mm, got {:.1} mm",
+            c_mm_print.w as f32 / dpmm(SS)
+        );
+        assert!(
+            c_pt.w as f32 / dpmm(SS) <= 27.0,
+            "MaxWidthMm(25) fixed-pt block should stay within ~25 mm, got {:.1} mm",
+            c_pt.w as f32 / dpmm(SS)
+        );
+        // Scale invariance: preview (720 dpi) and print (360 dpi) pick identical breaks and geometry.
+        let len_print = canvas_length_mm(&c_mm_print, SS, &opts);
+        let len_prev = canvas_length_mm(&c_mm_prev, PREVIEW_SCALE, &opts);
+        assert!((len_print - len_prev).abs() < 0.5, "print {len_print:.2} mm vs preview {len_prev:.2} mm");
+
+        // Short row under MaxWidthMm stays on 1 line (same width as unwrapped).
+        let short_raw = Label {
+            blocks: vec![Block::Text(TextBlock { text: "WT".into(), ..Default::default() })],
+            ..Default::default()
+        };
+        let short_mm = Label {
+            blocks: vec![Block::Text(TextBlock { text: "WT".into(), wrap: TextWrap::MaxWidthMm(30.0), ..Default::default() })],
+            ..Default::default()
+        };
+        assert_eq!(
+            r.render_canvas(&short_raw, &tape, &Vars::default(), &opts, SS).canvas.w,
+            r.render_canvas(&short_mm, &tape, &Vars::default(), &opts, SS).canvas.w
+        );
+
+        // Edge cases (UTF-8, NaN, zero, sideways rotation, empty) never panic.
+        for (text, wrap, rot) in [
+            ("", TextWrap::Lines(3), super::super::Rotation::R0),
+            ("   ", TextWrap::MaxWidthMm(20.0), super::super::Rotation::R0),
+            ("Übung_Äpfel_Österreich_Straße", TextWrap::Lines(255), super::super::Rotation::R0),
+            ("Übung_Äpfel_Österreich_Straße", TextWrap::MaxWidthMm(0.0), super::super::Rotation::R0),
+            ("Hello world", TextWrap::MaxWidthMm(f32::NAN), super::super::Rotation::R0),
+            ("Hello world", TextWrap::Lines(0), super::super::Rotation::R0),
+            (long_name, TextWrap::MaxWidthMm(20.0), super::super::Rotation::R90),
+        ] {
+            let lbl = Label {
+                blocks: vec![Block::Text(TextBlock { text: text.into(), wrap, rotation: rot, ..Default::default() })],
+                ..Default::default()
+            };
+            let _ = r.render_canvas(&lbl, &tape, &Vars::default(), &opts, SS);
+        }
     }
 }

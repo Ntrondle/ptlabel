@@ -9,7 +9,7 @@ use crate::icons::{self, Icon};
 use crate::menu::MenuCmd;
 use crate::label::{
     Align, BarKind, BarcodeBlock, Block, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock, SequenceBlock,
-    TextBlock, Vars, expand, sequence_placeholder,
+    TextBlock, TextWrap, Vars, expand, sequence_placeholder,
 };
 use crate::printer::{Event, PrinterHandle};
 use crate::proto::media::{self, TZE_WIDTHS};
@@ -3461,7 +3461,7 @@ fn text_editor(
         .show(ui);
     let focused = out.response.response.has_focus();
     spell_ui(ui, &out, &mut t.text, i, speller, target);
-    style_row(ui, i, t, fonts, filter, headers);
+    style_row(ui, i, t, fonts, filter, headers, true);
     focused
 }
 
@@ -3494,7 +3494,15 @@ fn field_menu(ui: &mut egui::Ui, target: &mut String, headers: &[String], space:
 }
 
 /// Font, size, B/I/U, alignment (shared by text and sequence blocks).
-fn style_row(ui: &mut egui::Ui, i: usize, t: &mut TextBlock, fonts: &[String], filter: &mut String, headers: &[String]) {
+fn style_row(
+    ui: &mut egui::Ui,
+    i: usize,
+    t: &mut TextBlock,
+    fonts: &[String],
+    filter: &mut String,
+    headers: &[String],
+    show_wrap: bool,
+) {
     ui.horizontal_wrapped(|ui| {
         field_menu(ui, &mut t.text, headers, true);
         let shown = if t.font.is_empty() { "System font".to_string() } else { t.font.clone() };
@@ -3536,7 +3544,56 @@ fn style_row(ui: &mut egui::Ui, i: usize, t: &mut TextBlock, fonts: &[String], f
         if turn.on_hover_text("Rotate 90° clockwise; 90°/270° run the text across the tape").clicked() {
             t.rotation = t.rotation.next();
         }
-        if t.text.contains('\n') {
+        if show_wrap {
+            ui.separator();
+            let wrap_lbl = match t.wrap {
+                TextWrap::None => "Wrap: Off",
+                TextWrap::Lines(_) => "Wrap: Lines",
+                TextWrap::MaxWidthMm(_) => "Wrap: Max width",
+            };
+            ComboBox::from_id_salt(("wrap", i))
+                .width(120.0)
+                .selected_text(wrap_lbl)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(matches!(t.wrap, TextWrap::None), "Off")
+                        .on_hover_text("Keep explicit line breaks only")
+                        .clicked()
+                    {
+                        t.wrap = TextWrap::None;
+                    }
+                    if ui
+                        .selectable_label(matches!(t.wrap, TextWrap::Lines(_)), "Balanced lines")
+                        .on_hover_text("Split long text into N roughly equal lines")
+                        .clicked()
+                        && !matches!(t.wrap, TextWrap::Lines(_))
+                    {
+                        t.wrap = TextWrap::Lines(2);
+                    }
+                    if ui
+                        .selectable_label(matches!(t.wrap, TextWrap::MaxWidthMm(_)), "Max width (mm)")
+                        .on_hover_text("Wrap automatically so text stays within a maximum width")
+                        .clicked()
+                        && !matches!(t.wrap, TextWrap::MaxWidthMm(_))
+                    {
+                        t.wrap = TextWrap::MaxWidthMm(35.0);
+                    }
+                })
+                .response
+                .on_hover_text("Automatically split long text or spreadsheet values across lines");
+            match &mut t.wrap {
+                TextWrap::None => {}
+                TextWrap::Lines(n) => {
+                    ui.add(DragValue::new(n).range(2..=12).speed(0.08).suffix(" lines"))
+                        .on_hover_text("Target number of balanced lines");
+                }
+                TextWrap::MaxWidthMm(mm) => {
+                    ui.add(DragValue::new(mm).range(5.0..=300.0).speed(0.5).fixed_decimals(0).suffix(" mm"))
+                        .on_hover_text("Maximum width of this text block");
+                }
+            }
+        }
+        if t.text.contains('\n') || (show_wrap && t.wrap != TextWrap::None) {
             ui.separator();
             ui.label("Line spacing");
             ui.add(DragValue::new(&mut t.line_spacing).range(0.5..=3.0).speed(0.01).fixed_decimals(2));
@@ -3584,7 +3641,7 @@ fn sequence_editor(
         ui.weak(format!("{txt}   ·   shown via {placeholder}"));
     } else {
         ui.weak(txt);
-        style_row(ui, i, &mut q.style, fonts, filter, &[]);
+        style_row(ui, i, &mut q.style, fonts, filter, &[], false);
     }
 }
 
