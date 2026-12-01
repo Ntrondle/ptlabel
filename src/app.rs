@@ -3608,7 +3608,8 @@ fn text_editor(
 
     if t.text != old_text {
         let cursor_hint = cur_range.map(|(_, _, p)| p);
-        sync_text_block_styles_on_edit(&old_text, &t.text, t, cursor_hint, mem.typing);
+        let new_text = t.text.clone();
+        sync_text_block_styles_on_edit(&old_text, &new_text, t, cursor_hint, mem.typing);
         mem.typing_at = cursor_hint;
         ui.ctx().request_repaint();
     }
@@ -3653,7 +3654,8 @@ fn text_editor(
     let before_spell = t.text.clone();
     spell_ui(ui, &out, &mut t.text, i, speller, target);
     if t.text != before_spell {
-        sync_text_block_styles_on_edit(&before_spell, &t.text, t, None, [None; 3]);
+        let after_spell = t.text.clone();
+        sync_text_block_styles_on_edit(&before_spell, &after_spell, t, None, [None; 3]);
     }
 
     // Clamp cached selection in case text shrank externally.
