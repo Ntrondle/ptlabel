@@ -9,7 +9,8 @@ use crate::icons::{self, Icon};
 use crate::menu::MenuCmd;
 use crate::label::{
     Align, BarKind, BarcodeBlock, Block, DataMatrixBlock, DmShape, Ec, ImageBlock, Label, QrBlock, SequenceBlock,
-    TextBlock, TextWrap, Vars, expand, sequence_placeholder,
+    TextBlock, TextWrap, Vars, char_is_bold, expand, is_range_bold, sequence_placeholder, sync_spans_on_edit,
+    toggle_bold_range,
 };
 use crate::printer::{Event, PrinterHandle};
 use crate::proto::media::{self, TZE_WIDTHS};
@@ -1317,6 +1318,7 @@ impl App {
                     if let Block::Text(t) = &mut self.p.label.blocks[i] {
                         if t.text.trim().is_empty() || t.text.trim() == "Label" {
                             t.text = snippet;
+                            t.bold_spans.clear();
                         } else {
                             if !t.text.ends_with([' ', '\n']) {
                                 t.text.push(' ');
@@ -3442,6 +3444,76 @@ fn spell_ui(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TextEditSelectionMemory {
+    /// Last non-empty char selection `(start, end)` while this TextEdit had focus, kept briefly
+    /// across focus loss so clicking the toolbar `B` button applies to the highlighted text.
+    sel: Option<(usize, usize)>,
+    /// Transient bold override toggled with ⌘B / Ctrl+B at a collapsed cursor.
+    typing_bold: Option<bool>,
+    typing_at: Option<usize>,
+}
+
+fn build_text_edit_job(
+    ui: &egui::Ui,
+    text: &str,
+    wrap_width: f32,
+    default_bold: bool,
+    bold_spans: &[(usize, usize)],
+    italic: bool,
+    underline: bool,
+) -> egui::text::LayoutJob {
+    let v = ui.visuals();
+    let sz = 18.0;
+    let reg_font = FontId::proportional(sz);
+    let bold_font = FontId::new(sz, egui::FontFamily::Name("bold".into()));
+    let lh = Some(ui.fonts_mut(|f| f.row_height(&reg_font)));
+    let reg_fmt = egui::TextFormat {
+        font_id: reg_font,
+        color: v.text_color(),
+        italics: italic,
+        underline: if underline { egui::Stroke::new(1.0, v.text_color()) } else { egui::Stroke::NONE },
+        line_height: lh,
+        ..Default::default()
+    };
+    let bold_fmt = egui::TextFormat {
+        font_id: bold_font,
+        color: v.strong_text_color(),
+        italics: italic,
+        underline: if underline { egui::Stroke::new(1.0, v.strong_text_color()) } else { egui::Stroke::NONE },
+        line_height: lh,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.keep_trailing_whitespace = true;
+    if text.is_empty() || default_bold || bold_spans.is_empty() {
+        job.append(text, 0.0, if default_bold { bold_fmt } else { reg_fmt });
+        return job;
+    }
+    let mut start_byte = 0usize;
+    let mut cur_bold: Option<bool> = None;
+    for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        let b = char_is_bold(false, bold_spans, char_idx);
+        match cur_bold {
+            Some(cb) if cb == b => {}
+            Some(cb) => {
+                job.append(&text[start_byte..byte_idx], 0.0, if cb { bold_fmt.clone() } else { reg_fmt.clone() });
+                start_byte = byte_idx;
+                cur_bold = Some(b);
+            }
+            None => {
+                start_byte = byte_idx;
+                cur_bold = Some(b);
+            }
+        }
+    }
+    if let Some(cb) = cur_bold {
+        job.append(&text[start_byte..], 0.0, if cb { bold_fmt } else { reg_fmt });
+    }
+    job
+}
+
 #[allow(clippy::too_many_arguments)]
 fn text_editor(
     ui: &mut egui::Ui,
@@ -3453,15 +3525,121 @@ fn text_editor(
     target: &mut Option<(usize, Miss, Vec<String>)>,
     headers: &[String],
 ) -> bool {
+    let te_id = ui.make_persistent_id(("text_edit", i));
+    let mem_id = te_id.with("sel_mem");
+    let mut mem: TextEditSelectionMemory = ui.data(|d| d.get_temp(mem_id)).unwrap_or_default();
+
+    let old_text = t.text.clone();
+    let orig_bold = t.bold;
+    let orig_spans = t.bold_spans.clone();
+    let italic = t.italic;
+    let underline = t.underline;
+    let typing_bold = mem.typing_bold;
+
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+        let cur = buf.as_str();
+        let job = if cur == old_text {
+            build_text_edit_job(ui, cur, wrap_width, orig_bold, &orig_spans, italic, underline)
+        } else if orig_bold && typing_bold == Some(false) {
+            let mut tmp = vec![(0, old_text.chars().count())];
+            sync_spans_on_edit(&old_text, cur, &mut tmp, None, typing_bold);
+            build_text_edit_job(ui, cur, wrap_width, false, &tmp, italic, underline)
+        } else if !orig_bold && (!orig_spans.is_empty() || typing_bold == Some(true)) {
+            let mut tmp = orig_spans.clone();
+            sync_spans_on_edit(&old_text, cur, &mut tmp, None, typing_bold);
+            build_text_edit_job(ui, cur, wrap_width, false, &tmp, italic, underline)
+        } else {
+            build_text_edit_job(ui, cur, wrap_width, orig_bold, &orig_spans, italic, underline)
+        };
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+
     let out = TextEdit::multiline(&mut t.text)
+        .id(te_id)
         .desired_rows(2)
         .desired_width(f32::INFINITY)
         .font(FontId::proportional(18.0))
         .hint_text("Text (Enter = new line)")
+        .layouter(&mut layouter)
         .show(ui);
     let focused = out.response.response.has_focus();
+
+    let cur_range = out.cursor_range.map(|r| {
+        let sr = r.as_sorted_char_range();
+        (sr.start.0, sr.end.0, r.primary.index.0)
+    });
+
+    if t.text != old_text {
+        let cursor_hint = cur_range.map(|(_, _, p)| p);
+        if t.bold && mem.typing_bold == Some(false) {
+            t.bold = false;
+            t.bold_spans = vec![(0, old_text.chars().count())];
+            sync_spans_on_edit(&old_text, &t.text, &mut t.bold_spans, cursor_hint, Some(false));
+        } else if !t.bold && (!t.bold_spans.is_empty() || mem.typing_bold == Some(true)) {
+            sync_spans_on_edit(&old_text, &t.text, &mut t.bold_spans, cursor_hint, mem.typing_bold);
+        }
+        mem.typing_at = cursor_hint;
+        ui.ctx().request_repaint();
+    }
+
+    if focused {
+        if let Some((a, b, p)) = cur_range {
+            if a < b {
+                mem.sel = Some((a, b));
+                mem.typing_bold = None;
+                mem.typing_at = None;
+            } else {
+                mem.sel = None;
+                if mem.typing_at != Some(p) {
+                    mem.typing_bold = None;
+                    mem.typing_at = None;
+                }
+            }
+        }
+        if ui.input_mut(|inp| inp.consume_key(Modifiers::COMMAND, Key::B)) {
+            if let Some((a, b, p)) = cur_range {
+                if a < b {
+                    toggle_bold_range(t, a, b);
+                    mem.sel = Some((a, b));
+                    mem.typing_bold = None;
+                    mem.typing_at = None;
+                    ui.ctx().request_repaint();
+                } else {
+                    let cur_b = mem.typing_bold.unwrap_or_else(|| {
+                        if p > 0 {
+                            char_is_bold(t.bold, &t.bold_spans, p - 1)
+                        } else {
+                            t.bold
+                        }
+                    });
+                    mem.typing_bold = Some(!cur_b);
+                    mem.typing_at = Some(p);
+                }
+            }
+        }
+    }
+
+    let before_spell = t.text.clone();
     spell_ui(ui, &out, &mut t.text, i, speller, target);
-    style_row(ui, i, t, fonts, filter, headers, true);
+    if t.text != before_spell && !t.bold && !t.bold_spans.is_empty() {
+        sync_spans_on_edit(&before_spell, &t.text, &mut t.bold_spans, None, None);
+    }
+
+    // Clamp cached selection in case text shrank externally.
+    let char_len = t.text.chars().count();
+    let active_sel = mem.sel.and_then(|(a, b)| {
+        let (a, b) = (a.min(char_len), b.min(char_len));
+        (a < b).then_some((a, b))
+    });
+    let b_clicked = style_row(ui, i, t, fonts, filter, headers, true, active_sel, Some(te_id), mem.typing_bold);
+    if b_clicked && active_sel.is_none() {
+        mem.typing_bold = None;
+        mem.typing_at = None;
+    }
+    if !focused && !b_clicked && ui.input(|inp| inp.pointer.any_released()) {
+        mem.sel = None;
+    }
+    ui.data_mut(|d| d.insert_temp(mem_id, mem));
     focused
 }
 
@@ -3494,6 +3672,8 @@ fn field_menu(ui: &mut egui::Ui, target: &mut String, headers: &[String], space:
 }
 
 /// Font, size, B/I/U, alignment (shared by text and sequence blocks).
+/// Returns `true` if the Bold button was clicked.
+#[allow(clippy::too_many_arguments)]
 fn style_row(
     ui: &mut egui::Ui,
     i: usize,
@@ -3502,7 +3682,11 @@ fn style_row(
     filter: &mut String,
     headers: &[String],
     show_wrap: bool,
-) {
+    sel: Option<(usize, usize)>,
+    te_id: Option<egui::Id>,
+    typing_bold: Option<bool>,
+) -> bool {
+    let mut b_clicked = false;
     ui.horizontal_wrapped(|ui| {
         field_menu(ui, &mut t.text, headers, true);
         let shown = if t.font.is_empty() { "System font".to_string() } else { t.font.clone() };
@@ -3535,7 +3719,41 @@ fn style_row(
             ui.add(DragValue::new(pt).range(3.0..=200.0).speed(0.2).fixed_decimals(1).suffix(" pt"));
         }
         ui.separator();
-        ui.toggle_value(&mut t.bold, RichText::new(" B ").strong());
+        if show_wrap {
+            let bold_on = match sel {
+                Some((a, b)) if a < b => is_range_bold(t.bold, &t.bold_spans, a, b),
+                _ => typing_bold.unwrap_or_else(|| {
+                    t.bold || (!t.text.is_empty() && is_range_bold(t.bold, &t.bold_spans, 0, t.text.chars().count()))
+                }),
+            };
+            let mut bold_ui = bold_on;
+            let b_tip = if cfg!(target_os = "macos") {
+                "Bold — select text to bold part of it, or ⌘B"
+            } else {
+                "Bold — select text to bold part of it, or Ctrl+B"
+            };
+            if ui.toggle_value(&mut bold_ui, RichText::new(" B ").strong()).on_hover_text(b_tip).clicked() {
+                b_clicked = true;
+                if let Some((a, b)) = sel.filter(|&(a, b)| a < b) {
+                    toggle_bold_range(t, a, b);
+                    if let Some(id) = te_id {
+                        if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(a),
+                                egui::text::CCursor::new(b),
+                            )));
+                            st.store(ui.ctx(), id);
+                        }
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                } else {
+                    t.bold = !bold_on;
+                    t.bold_spans.clear();
+                }
+            }
+        } else {
+            ui.toggle_value(&mut t.bold, RichText::new(" B ").strong());
+        }
         ui.toggle_value(&mut t.italic, RichText::new(" I ").italics());
         ui.toggle_value(&mut t.underline, RichText::new(" U ").underline());
         ui.separator();
@@ -3599,6 +3817,7 @@ fn style_row(
             ui.add(DragValue::new(&mut t.line_spacing).range(0.5..=3.0).speed(0.01).fixed_decimals(2));
         }
     });
+    b_clicked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3641,7 +3860,7 @@ fn sequence_editor(
         ui.weak(format!("{txt}   ·   shown via {placeholder}"));
     } else {
         ui.weak(txt);
-        style_row(ui, i, &mut q.style, fonts, filter, &[], false);
+        style_row(ui, i, &mut q.style, fonts, filter, &[], false, None, None, None);
     }
 }
 

@@ -63,6 +63,10 @@ pub struct TextBlock {
     /// `None` = auto-fit to the tape height.
     pub size_pt: Option<f32>,
     pub bold: bool,
+    /// Optional per-character bold ranges `[start, end)` in char indices into `text`
+    /// (used when only part of the text block is bold).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bold_spans: Vec<(usize, usize)>,
     pub italic: bool,
     pub underline: bool,
     pub align: Align,
@@ -83,6 +87,7 @@ impl Default for TextBlock {
             font: String::new(),
             size_pt: None,
             bold: false,
+            bold_spans: Vec::new(),
             italic: false,
             underline: false,
             align: Align::Center,
@@ -335,12 +340,187 @@ pub struct Vars {
     pub row: Option<Arc<Record>>,
 }
 
+/// Expanded text paired with a per-character bold flag (1:1 with `text.chars()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledText {
+    pub text: String,
+    pub bold: Vec<bool>,
+}
+
+impl StyledText {
+    pub fn uniform(text: String, bold: bool) -> Self {
+        let n = text.chars().count();
+        Self { text, bold: vec![bold; n] }
+    }
+}
+
+/// Clamp, sort, and coalesce bold character spans to `0..max_len`.
+pub fn normalize_spans(spans: &mut Vec<(usize, usize)>, max_len: usize) {
+    spans.retain_mut(|(s, e)| {
+        *s = (*s).min(max_len);
+        *e = (*e).min(max_len);
+        *s < *e
+    });
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans.drain(..) {
+        if let Some(last) = out.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            out.push((s, e));
+        }
+    }
+    *spans = out;
+}
+
+pub fn char_is_bold(default_bold: bool, spans: &[(usize, usize)], idx: usize) -> bool {
+    default_bold || spans.iter().any(|&(s, e)| idx >= s && idx < e)
+}
+
+/// True if every character in `start..end` is bold.
+pub fn is_range_bold(default_bold: bool, spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    if start >= end {
+        return default_bold;
+    }
+    if default_bold {
+        return true;
+    }
+    (start..end).all(|i| spans.iter().any(|&(s, e)| i >= s && i < e))
+}
+
+/// Toggle bold formatting on the character range `[start, end)` of a [`TextBlock`].
+pub fn toggle_bold_range(t: &mut TextBlock, start: usize, end: usize) {
+    let len = t.text.chars().count();
+    let (a, b) = (start.min(len), end.min(len));
+    if a >= b {
+        return;
+    }
+    if t.bold {
+        t.bold = false;
+        t.bold_spans = vec![(0, len)];
+    }
+    normalize_spans(&mut t.bold_spans, len);
+    if is_range_bold(false, &t.bold_spans, a, b) {
+        let mut next = Vec::with_capacity(t.bold_spans.len() + 1);
+        for &(s, e) in &t.bold_spans {
+            if e <= a || s >= b {
+                next.push((s, e));
+            } else {
+                if s < a {
+                    next.push((s, a));
+                }
+                if e > b {
+                    next.push((b, e));
+                }
+            }
+        }
+        t.bold_spans = next;
+    } else {
+        t.bold_spans.push((a, b));
+        normalize_spans(&mut t.bold_spans, len);
+    }
+}
+
+/// Keep character-index `spans` aligned after a single-site text edit (`old` -> `new`).
+pub fn sync_spans_on_edit(
+    old: &str,
+    new: &str,
+    spans: &mut Vec<(usize, usize)>,
+    cursor_hint: Option<usize>,
+    insert_bold: Option<bool>,
+) {
+    if old == new {
+        return;
+    }
+    let old_c: Vec<char> = old.chars().collect();
+    let new_c: Vec<char> = new.chars().collect();
+    let (old_len, new_len) = (old_c.len(), new_c.len());
+
+    let max_pref = old_len.min(new_len).min(cursor_hint.unwrap_or(usize::MAX));
+    let mut prefix = 0;
+    while prefix < max_pref && old_c[prefix] == new_c[prefix] {
+        prefix += 1;
+    }
+    let max_suf = (old_len - prefix)
+        .min(new_len - prefix)
+        .min(cursor_hint.map(|c| new_len.saturating_sub(c)).unwrap_or(usize::MAX));
+    let mut suffix = 0;
+    while suffix < max_suf && old_c[old_len - 1 - suffix] == new_c[new_len - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let old_end = old_len - suffix;
+    let new_end = new_len - suffix;
+    let ins_len = new_end - prefix;
+
+    let ins_bold = match insert_bold {
+        Some(b) => b,
+        None if ins_len == 0 => false,
+        None => {
+            if old_end > prefix && is_range_bold(false, spans, prefix, old_end) {
+                true
+            } else if ins_len == 1 && new_c[prefix] == '\n' && !char_is_bold(false, spans, prefix) {
+                false
+            } else if prefix > 0 && old_c[prefix - 1] != '\n' {
+                char_is_bold(false, spans, prefix - 1)
+            } else {
+                false
+            }
+        }
+    };
+
+    let mut next = Vec::with_capacity(spans.len() + 2);
+    for &(s, e) in spans.iter() {
+        if s < prefix {
+            next.push((s, e.min(prefix)));
+        }
+        if e > old_end {
+            next.push((s.max(old_end) - old_end + new_end, e - old_end + new_end));
+        }
+    }
+    if ins_len > 0 && ins_bold {
+        next.push((prefix, new_end));
+    }
+    normalize_spans(&mut next, new_len);
+    *spans = next;
+}
+
+fn resolve_key(key: &str, v: &Vars, now: &chrono::DateTime<chrono::Local>) -> Option<String> {
+    match key {
+        "n" => Some(v.n.to_string()),
+        "date" => Some(now.format("%Y-%m-%d").to_string()),
+        "time" => Some(now.format("%H:%M").to_string()),
+        "seq" => Some(v.seqs.first().cloned().unwrap_or_default()),
+        k if k.starts_with("seq")
+            && k.len() > 3
+            && !k[3..].starts_with('0')
+            && k[3..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            k[3..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| v.seqs.get(idx - 1).cloned())
+                .or_else(|| v.row.as_ref().and_then(|r| r.get(k)).map(String::from))
+        }
+        // Width capped: i64 has at most 20 chars, and a typo must not allocate gigabytes.
+        k if k.starts_with("n:") => k[2..]
+            .parse::<usize>()
+            .ok()
+            .filter(|&w| w <= 32)
+            .map(|w| format!("{:0w$}", v.n, w = w)),
+        k => v.row.as_ref().and_then(|r| r.get(k)).map(String::from),
+    }
+}
+
 /// Expand `{n}`, `{n:03}`, `{seq}`, `{seq2}`, …, `{date}`, `{time}` and `{Column}` (spreadsheet);
 /// unknown keys stay verbatim.
 pub fn expand(s: &str, v: &Vars) -> String {
     if !s.contains('{') {
         return s.to_string();
     }
+    let now = chrono::Local::now();
     let mut out = String::with_capacity(s.len() + 8);
     let mut rest = s;
     while let Some(i) = rest.find('{') {
@@ -357,32 +537,7 @@ pub fn expand(s: &str, v: &Vars) -> String {
             rest = &after[k..];
             continue;
         }
-        let now = chrono::Local::now();
-        let rep = match key {
-            "n" => Some(v.n.to_string()),
-            "date" => Some(now.format("%Y-%m-%d").to_string()),
-            "time" => Some(now.format("%H:%M").to_string()),
-            "seq" => Some(v.seqs.first().cloned().unwrap_or_default()),
-            k if k.starts_with("seq")
-                && k.len() > 3
-                && !k[3..].starts_with('0')
-                && k[3..].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                k[3..]
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|idx| v.seqs.get(idx - 1).cloned())
-                    .or_else(|| v.row.as_ref().and_then(|r| r.get(k)).map(String::from))
-            }
-            // Width capped: i64 has at most 20 chars, and a typo must not allocate gigabytes.
-            k if k.starts_with("n:") => k[2..]
-                .parse::<usize>()
-                .ok()
-                .filter(|&w| w <= 32)
-                .map(|w| format!("{:0w$}", v.n, w = w)),
-            k => v.row.as_ref().and_then(|r| r.get(k)).map(String::from),
-        };
-        match rep {
+        match resolve_key(key, v, &now) {
             Some(r) => out.push_str(&r),
             None => {
                 out.push('{');
@@ -394,6 +549,58 @@ pub fn expand(s: &str, v: &Vars) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Like [`expand`], while preserving per-character inline bold spans (including across expanded
+/// placeholders — bolding either `{Col}` or `Col` inside it makes the expanded value bold).
+pub fn expand_styled(s: &str, default_bold: bool, spans: &[(usize, usize)], v: &Vars) -> StyledText {
+    if default_bold || spans.is_empty() {
+        return StyledText::uniform(expand(s, v), default_bold);
+    }
+    let now = chrono::Local::now();
+    let mut text = String::with_capacity(s.len() + 8);
+    let mut bold = Vec::with_capacity(s.len() + 8);
+    let push_lit = |lit: &str, start_c: usize, text: &mut String, bold: &mut Vec<bool>| -> usize {
+        text.push_str(lit);
+        let mut c = start_c;
+        for _ in lit.chars() {
+            bold.push(char_is_bold(false, spans, c));
+            c += 1;
+        }
+        c
+    };
+    let mut rest = s;
+    let mut pos = 0usize;
+    while let Some(i) = rest.find('{') {
+        pos = push_lit(&rest[..i], pos, &mut text, &mut bold);
+        let after = &rest[i + 1..];
+        let Some(j) = after.find('}') else {
+            let _ = push_lit(&rest[i..], pos, &mut text, &mut bold);
+            return StyledText { text, bold };
+        };
+        let key = &after[..j];
+        if let Some(k) = key.rfind('{') {
+            pos = push_lit(&rest[i..i + 1 + k], pos, &mut text, &mut bold);
+            rest = &after[k..];
+            continue;
+        }
+        let ph_len = 1 + key.chars().count() + 1;
+        let ph_end = pos + ph_len;
+        match resolve_key(key, v, &now) {
+            Some(r) => {
+                let ph_bold = (pos..ph_end).any(|c| char_is_bold(false, spans, c));
+                text.push_str(&r);
+                bold.extend(std::iter::repeat_n(ph_bold, r.chars().count()));
+            }
+            None => {
+                let _ = push_lit(&rest[i..i + 1 + j + 1], pos, &mut text, &mut bold);
+            }
+        }
+        pos = ph_end;
+        rest = &after[j + 1..];
+    }
+    let _ = push_lit(rest, pos, &mut text, &mut bold);
+    StyledText { text, bold }
 }
 
 #[cfg(test)]
@@ -485,5 +692,49 @@ mod tests {
         assert!(mk("{n:03}").uses("n") && mk("{n}").uses("n"));
         assert!(!mk("{name}").uses("n"));
         assert!(!mk("{PartNo}").uses("Part") && mk("{PartNo}").uses("PartNo"));
+    }
+
+    #[test]
+    fn inline_bold_spans_toggle_sync_and_expand() {
+        let mut t = TextBlock { text: "Sample A\n2026".into(), ..Default::default() };
+        toggle_bold_range(&mut t, 0, 6);
+        assert_eq!(t.bold_spans, vec![(0, 6)]);
+        assert!(!t.bold);
+        assert!(is_range_bold(t.bold, &t.bold_spans, 0, 6));
+        assert!(!is_range_bold(t.bold, &t.bold_spans, 0, 8));
+
+        // Un-bolding a sub-range splits cleanly; whole-block bold materializes spans when partially unbolded.
+        toggle_bold_range(&mut t, 2, 4);
+        assert_eq!(t.bold_spans, vec![(0, 2), (4, 6)]);
+        let mut all = TextBlock { text: "Hello world".into(), bold: true, ..Default::default() };
+        toggle_bold_range(&mut all, 6, 11);
+        assert!(!all.bold);
+        assert_eq!(all.bold_spans, vec![(0, 6)]);
+
+        // Sync across insertion, deletion, newline at end, and UTF-8.
+        let mut spans = vec![(0, 6)];
+        sync_spans_on_edit("Sample A", "Samples A", &mut spans, Some(7), None);
+        assert_eq!(spans, vec![(0, 7)]);
+        sync_spans_on_edit("Samples A", "Sam A", &mut spans, Some(3), None);
+        assert_eq!(spans, vec![(0, 3)]);
+        sync_spans_on_edit("Sam A", "Sam A\n", &mut spans, Some(6), None);
+        assert_eq!(spans, vec![(0, 3)]);
+        let mut title = vec![(0, 5)];
+        sync_spans_on_edit("Title", "Title\n", &mut title, Some(6), None);
+        sync_spans_on_edit("Title\n", "Title\nsub", &mut title, Some(9), None);
+        assert_eq!(title, vec![(0, 5)]);
+
+        // Expanding placeholders preserves bold even if only the inner column name was bolded.
+        let row = Record { headers: Arc::new(vec!["Sample".into(), "Bin".into()]), values: vec!["B16".into(), "A2".into()] };
+        let v = Vars { row: Some(Arc::new(row)), ..Default::default() };
+        let styled = expand_styled("{Sample} {Bin}", false, &[(1, 7)], &v);
+        assert_eq!(styled.text, "B16 A2");
+        assert_eq!(styled.bold, vec![true, true, true, false, false, false]);
+
+        // Round-trip serde preserves bold_spans and omits it when empty.
+        let json_plain = serde_json::to_string(&TextBlock::default()).unwrap();
+        assert!(!json_plain.contains("bold_spans"));
+        let back: TextBlock = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
     }
 }
