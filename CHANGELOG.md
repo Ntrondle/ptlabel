@@ -2,6 +2,20 @@
 
 All notable changes to PTLabel are documented in this file.
 
+## [2.5.4] - 2026-12-05
+
+### Fixes
+- **Crash with long text in a fixed-length label:** A long line of auto-sized text in a short fixed-length label could close the app while it shrank the text to fit. It now shrinks down to the smallest size and, if it still doesn't fit, shows the usual "content is longer than the fixed length" warning.
+- **Unsaved-changes prompt:** New, Open, Open Recent and dropping a `.ptlabel` file onto the window now ask to save without blocking the window, which could crash on macOS.
+- **Edited images are picked up:** Changing an image file on disk now updates the preview and the next print; before, the old picture stayed until the app was restarted.
+- **New / Open start clean:** The spreadsheet filter, picked columns and spell-check target of the previous label no longer carry over.
+- **Auto-connect setting stays as you set it:** Choosing **No printer (design only)** keeps the app offline for the session without unticking **Auto-connect to discovered printer on launch**.
+- **CLI:** Piping output into a command that exits early (`ptlabel list | head -1`) no longer aborts.
+
+### Performance
+- **Faster spreadsheet table:** Column widths and filtered rows are computed once per table instead of on every frame, which keeps large sheets smooth while scrolling, selecting and filtering.
+- **Less work per frame** for the live preview and the block editors.
+
 ## [2.5.3] - 2026-12-01
 
 ### Rich Text Formatting
