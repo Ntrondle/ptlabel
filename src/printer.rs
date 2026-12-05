@@ -108,7 +108,7 @@ impl PrinterHandle {
                                 }
                             };
                             let go = ready(&st);
-                            if last.as_ref() != Some(&Ok(st.clone())) {
+                            if !matches!(&last, Some(Ok(prev)) if *prev == st) {
                                 last = Some(Ok(st.clone()));
                                 send(Event::Status(st));
                             }

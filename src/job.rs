@@ -58,11 +58,7 @@ impl Pager {
 
     /// (distinct labels, total labels) for `rows` selected spreadsheet rows; None = until stopped.
     pub fn counts(label: &Label, s: &PrintSettings, rows: usize) -> (Option<u32>, Option<u32>) {
-        let seq_count = label
-            .blocks
-            .iter()
-            .filter_map(|b| if let crate::label::Block::Sequence(q) = b { Some(q.count.max(1)) } else { None })
-            .max();
+        let seq_count = label.sequences().map(|q| q.count.max(1)).max();
         let records = if s.infinite {
             None
         } else if rows > 0 {
@@ -137,8 +133,9 @@ pub fn run_job(
         let mut buf = Vec::new();
         loop {
             let fresh;
-            let bm: &Bitmap = if static_page && cached.is_some() {
-                cached.as_ref().unwrap()
+            // `cached` is only ever filled for a static page.
+            let bm: &Bitmap = if let Some(b) = &cached {
+                b
             } else {
                 let r = renderer
                     .lock()
@@ -148,8 +145,7 @@ pub fn run_job(
                     bail!("{}", r.warnings.join("; "));
                 }
                 if static_page {
-                    cached = Some(r.bitmap);
-                    cached.as_ref().unwrap()
+                    &*cached.insert(r.bitmap)
                 } else {
                     fresh = r.bitmap;
                     &fresh

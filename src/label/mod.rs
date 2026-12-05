@@ -33,7 +33,7 @@ impl Rotation {
         self.quarters() as u16 * 90
     }
     pub fn from_degrees(d: u16) -> Option<Self> {
-        (d % 90 == 0).then(|| Self::ALL[(d / 90 % 4) as usize])
+        d.is_multiple_of(90).then(|| Self::ALL[(d / 90 % 4) as usize])
     }
     /// Next clockwise step (270° wraps to 0°).
     pub fn next(self) -> Self {

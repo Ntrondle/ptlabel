@@ -143,7 +143,8 @@ pub struct Renderer {
     fs: FontSystem,
     cache: SwashCache,
     metrics: HashMap<(String, bool, bool), (f32, f32)>,
-    images: HashMap<String, Arc<image::GrayAlphaImage>>,
+    /// Per path: (file mtime when decoded, image).
+    images: HashMap<String, (Option<std::time::SystemTime>, Arc<image::GrayAlphaImage>)>,
     /// Per path: (source it was made from, target height, inverted, Lanczos-resized grey image).
     resized: HashMap<String, (Arc<image::GrayAlphaImage>, u32, bool, Arc<image::GrayImage>)>,
 }
@@ -314,7 +315,7 @@ impl Renderer {
                         if auto_w == 0 {
                             break;
                         }
-                        scale = (scale * (avail_text as f32 / auto_w as f32) * 0.98).clamp(0.05, scale * 0.95);
+                        scale = (scale * (avail_text as f32 / auto_w as f32) * 0.98).min(scale * 0.95).max(0.05);
                     }
                 }
             }
@@ -727,7 +728,7 @@ impl Renderer {
         scale: f32,
     ) -> Canvas {
         let q = t.rotation.quarters();
-        if q % 2 == 0 {
+        if q.is_multiple_of(2) {
             return turn(&self.draw_lines(lines, font, st, size, (asc, desc), h, s), q, h, s);
         }
         let mut size = size;
@@ -923,7 +924,7 @@ impl Renderer {
                 }
                 let d = if data.starts_with(['À', 'Ɓ', 'Ć']) {
                     data.to_string()
-                } else if data.len() >= 4 && data.len() % 2 == 0 && data.bytes().all(|c| c.is_ascii_digit()) {
+                } else if data.len() >= 4 && data.len().is_multiple_of(2) && data.bytes().all(|c| c.is_ascii_digit()) {
                     format!("Ć{data}")
                 } else {
                     format!("Ɓ{data}")
@@ -980,11 +981,18 @@ impl Renderer {
         if ib.path.is_empty() {
             return Ok(Canvas::new(0, h));
         }
+        // Decode once per file version: an image edited on disk is picked up by the next render.
+        let mtime = std::fs::metadata(&ib.path).and_then(|m| m.modified()).ok();
         let img = match self.images.get(&ib.path) {
-            Some(i) => i.clone(),
-            None => {
+            Some((t, i)) if *t == mtime => i.clone(),
+            _ => {
                 let i = Arc::new(image::open(&ib.path)?.to_luma_alpha8());
-                self.images.insert(ib.path.clone(), i.clone());
+                if self.images.len() >= 32 {
+                    // Full-resolution sources of images no longer on the label.
+                    self.images.clear();
+                    self.resized.clear();
+                }
+                self.images.insert(ib.path.clone(), (mtime, i.clone()));
                 i
             }
         };
@@ -1294,18 +1302,16 @@ impl<'a> StyledStr<'a> {
         let mut out = Vec::new();
         let mut byte_start = 0usize;
         let mut char_start = 0usize;
-        let mut char_idx = 0usize;
-        for (byte_idx, c) in self.text.char_indices() {
+        for (char_idx, (byte_idx, c)) in self.text.char_indices().enumerate() {
             if c == '\n' {
                 let seg = StyledStr {
                     text: &self.text[byte_start..byte_idx],
-                    style: &self.style[char_start..char_idx.min(self.style.len())],
+                    style: &self.style[char_start.min(self.style.len())..char_idx.min(self.style.len())],
                 };
                 out.push(seg.trim_end());
                 byte_start = byte_idx + 1;
                 char_start = char_idx + 1;
             }
-            char_idx += 1;
         }
         let seg = StyledStr {
             text: &self.text[byte_start..],
@@ -1318,19 +1324,17 @@ impl<'a> StyledStr<'a> {
     fn split_whitespace(self) -> Vec<StyledStr<'a>> {
         let mut out = Vec::new();
         let mut word_start: Option<(usize, usize)> = None;
-        let mut char_idx = 0usize;
-        for (byte_idx, c) in self.text.char_indices() {
+        for (char_idx, (byte_idx, c)) in self.text.char_indices().enumerate() {
             if c.is_whitespace() {
                 if let Some((bs, cs)) = word_start.take() {
                     out.push(StyledStr {
                         text: &self.text[bs..byte_idx],
-                        style: &self.style[cs..char_idx.min(self.style.len())],
+                        style: &self.style[cs.min(self.style.len())..char_idx.min(self.style.len())],
                     });
                 }
             } else if word_start.is_none() {
                 word_start = Some((byte_idx, char_idx));
             }
-            char_idx += 1;
         }
         if let Some((bs, cs)) = word_start {
             out.push(StyledStr {
@@ -1366,7 +1370,7 @@ impl<'a> StyledStr<'a> {
                     if b_end < self.text.len() {
                         out.push(StyledStr {
                             text: &self.text[b_start..b_end],
-                            style: &self.style[c_start..c_end.min(self.style.len())],
+                            style: &self.style[c_start.min(self.style.len())..c_end.min(self.style.len())],
                         });
                         b_start = b_end;
                         c_start = c_end;
@@ -1733,6 +1737,23 @@ mod tests {
     }
 
     #[test]
+    fn fixed_length_shrink_never_panics() {
+        // The shrink loop used to `clamp(0.05, scale * 0.95)` with min > max once scale fell below ~0.053.
+        let mut r = Renderer::new();
+        let tape = Tape::tze(12).unwrap();
+        let o = PageOpts::default();
+        for n in (20..2400).step_by(20) {
+            let label = Label {
+                blocks: vec![Block::Text(TextBlock { text: "W".repeat(n), wrap: crate::label::TextWrap::None, ..Default::default() })],
+                fixed_length: true,
+                length_mm: 20.0,
+                ..Default::default()
+            };
+            r.render(&label, &tape, &Vars::default(), &o);
+        }
+    }
+
+    #[test]
     fn trailing_newline_does_not_shrink_text() {
         let mut r = Renderer::new();
         let tape = Tape::tze(12).unwrap();
@@ -1828,7 +1849,7 @@ mod tests {
         let img = image::GrayAlphaImage::from_fn(20, 20, |x, y| {
             if (5..15).contains(&x) && (5..15).contains(&y) { image::LumaA([0, 255]) } else { image::LumaA([0, 0]) }
         });
-        r.images.insert("mem:test".into(), Arc::new(img));
+        r.images.insert("mem:test".into(), (None, Arc::new(img)));
         let ink = |r: &mut Renderer, invert| {
             let ib = ImageBlock { path: "mem:test".into(), invert, ..Default::default() };
             let c = r.image_block(&ib, 40, 1).unwrap();
@@ -2002,17 +2023,17 @@ mod tests {
             ..Default::default()
         };
         let mut r = Renderer::new();
-        r.images.insert("mem:logo".into(), img(3));
+        r.images.insert("mem:logo".into(), (None, img(3)));
         let a = r.render(&label, &tape, &Vars::default(), &o).bitmap;
         assert_eq!(r.resized.len(), 1);
         assert_eq!(r.render(&label, &tape, &Vars::default(), &o).bitmap, a, "cached");
         r.resized.clear();
         assert_eq!(r.render(&label, &tape, &Vars::default(), &o).bitmap, a, "recomputed");
         // A different source under the same path (reloaded file) must not hit the old entry.
-        r.images.insert("mem:logo".into(), img(7));
+        r.images.insert("mem:logo".into(), (None, img(7)));
         let b = r.render(&label, &tape, &Vars::default(), &o).bitmap;
         let mut fresh = Renderer::new();
-        fresh.images.insert("mem:logo".into(), img(7));
+        fresh.images.insert("mem:logo".into(), (None, img(7)));
         assert_eq!(b, fresh.render(&label, &tape, &Vars::default(), &o).bitmap);
         assert_ne!(a, b);
     }

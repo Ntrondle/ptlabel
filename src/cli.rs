@@ -6,6 +6,7 @@ use crate::label::{Block, Label, Rotation, TextBlock};
 use crate::proto::Tape;
 use crate::transport::{PrinterId, discovery};
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -90,9 +91,22 @@ fn label_from(a: &Args, words: &[String]) -> Result<Label> {
     })
 }
 
+/// Write a line to stdout; a closed pipe (`ptlabel list | head -1`) is not an error, where
+/// `println!` would panic and abort.
+fn out_line(args: std::fmt::Arguments<'_>) -> Result<()> {
+    match writeln!(std::io::stdout().lock(), "{args}") {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+macro_rules! outln {
+    ($($t:tt)*) => { out_line(format_args!($($t)*))? };
+}
+
 pub fn run(args: Vec<String>) -> Result<()> {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
+        outln!("{USAGE}");
         return Ok(());
     }
     let a = parse(&args[1..])?;
@@ -105,9 +119,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let v = found.lock().unwrap();
             if v.is_empty() {
                 #[cfg(target_os = "windows")]
-                println!("no printers found (pair the PT-P710BT in Settings > Bluetooth & devices)");
+                outln!("no printers found (pair the PT-P710BT in Settings > Bluetooth & devices)");
                 #[cfg(not(target_os = "windows"))]
-                println!("no printers found (pair the PT-P710BT in System Settings > Bluetooth)");
+                outln!("no printers found (pair the PT-P710BT in System Settings > Bluetooth)");
             }
             for p in v.iter() {
                 let target = match &p.link {
@@ -115,19 +129,19 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | crate::transport::Link::Usb(s)
                     | crate::transport::Link::Network(s) => s,
                 };
-                println!("{:<40} {}", p.display(), target);
+                outln!("{:<40} {}", p.display(), target);
             }
         }
         "status" => {
             let target = a.rest.first().context("status <target>")?;
             let id = PrinterId::from_target(target);
             let st = id.open().status()?;
-            println!("raw     {}", st.raw.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
-            println!("model   {} (0x{:02X})", st.model_name().unwrap_or("?"), st.model_code());
-            println!("state   {}", st.summary());
+            outln!("raw     {}", st.raw.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
+            outln!("model   {} (0x{:02X})", st.model_name().unwrap_or("?"), st.model_code());
+            outln!("state   {}", st.summary());
             match st.tape() {
-                Some(t) => println!("tape    {} ({} printable pins)", t.describe(), t.print_pins),
-                None => println!("tape    none"),
+                Some(t) => outln!("tape    {} ({} printable pins)", t.describe(), t.print_pins),
+                None => outln!("tape    none"),
             }
         }
         "render" => {
@@ -146,7 +160,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 eprintln!("warning: content is longer than the fixed length");
             }
             save_png(&out.bitmap, &tape, &a.settings.opts, std::path::Path::new(&a.out))?;
-            println!(
+            outln!(
                 "{} -> {}x{} dots, {:.1} mm long (fonts {:?}, render {:?})",
                 a.out,
                 out.bitmap.w,
@@ -167,9 +181,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let n = run_job(t.as_mut(), &renderer, &job, &stop, &mut |d, n| {
                 eprintln!("printed {d}/{}", n.map_or("∞".into(), |n| n.to_string()))
             })?;
-            println!("done: {n} label(s)");
+            outln!("done: {n} label(s)");
         }
-        "-h" | "--help" | "help" => println!("{USAGE}"),
+        "help" => outln!("{USAGE}"),
         other => bail!("unknown command {other}\n\n{USAGE}"),
     }
     Ok(())

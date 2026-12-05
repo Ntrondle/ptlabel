@@ -60,7 +60,10 @@ impl Record {
             .headers
             .iter()
             .position(|h| h == k)
-            .or_else(|| self.headers.iter().position(|h| h.to_lowercase() == k.to_lowercase()))?;
+            .or_else(|| {
+                let lk = k.to_lowercase();
+                self.headers.iter().position(|h| h.to_lowercase() == lk)
+            })?;
         Some(self.values.get(i).map_or("", String::as_str))
     }
 }

@@ -298,6 +298,7 @@ pub struct App {
     /// Loaded spreadsheet for `p.label.data`.
     table: Option<Table>,
     table_err: Option<String>,
+    table_view: TableView,
     table_filter: String,
     /// Staged field names for multi-field insertion (`{col1} {col2}…`).
     picked_fields: Vec<String>,
@@ -324,6 +325,8 @@ pub struct App {
     /// Active pointer press / horizontal drag-to-reorder state inside the preview.
     preview_drag: Option<PreviewDrag>,
     /// Native file dialogs run off the UI frame (avoids macOS winit re-entrancy crashes).
+    /// "No printer (design only)" was picked: no auto-connect for the rest of this session.
+    stay_offline: bool,
     dialog_rx: crossbeam_channel::Receiver<DialogRes>,
     dialog_tx: crossbeam_channel::Sender<DialogRes>,
     dialog_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -370,6 +373,35 @@ enum DialogRes {
     SaveLabel(std::path::PathBuf),
     ExportPng(std::path::PathBuf),
     PickImage { block: usize, path: std::path::PathBuf },
+    /// Answer to the unsaved-changes prompt: save to `save_to` first (None = don't save), then replace.
+    Replace { save_to: Option<std::path::PathBuf>, with: Replace },
+}
+
+/// What takes the place of the current label.
+enum Replace {
+    New,
+    Open(std::path::PathBuf, Box<Label>),
+}
+
+/// Per-table view state that is costly to rebuild every frame; dropped when the table reloads.
+#[derive(Default)]
+struct TableView {
+    /// Filter text `rows` was built for.
+    filter: Option<String>,
+    /// Rows matching the filter, in sheet order.
+    rows: Arc<Vec<usize>>,
+    /// Column widths and the style (font size, cell pad, min/max width, pixels per point) they were measured with.
+    widths: Option<([f32; 5], Arc<Vec<f32>>)>,
+}
+
+impl TableView {
+    fn rows(&mut self, t: &Table, filter: &str) -> Arc<Vec<usize>> {
+        if self.filter.as_deref() != Some(filter) {
+            self.rows = Arc::new(filtered_rows(t, filter));
+            self.filter = Some(filter.to_string());
+        }
+        self.rows.clone()
+    }
 }
 
 enum Upd {
@@ -426,6 +458,7 @@ impl App {
             s.spacing.scroll = scroll;
         });
         let history = History::new(p.label.clone());
+        let (dialog_tx, dialog_rx) = crossbeam_channel::unbounded();
         let mut app = Self {
             p,
             renderer: Arc::new(Mutex::new(renderer)),
@@ -455,6 +488,7 @@ impl App {
             spell_target: None,
             table: None,
             table_err: None,
+            table_view: TableView::default(),
             table_filter: String::new(),
             picked_fields: vec![],
             sel_rows_auto: true,
@@ -469,15 +503,9 @@ impl App {
             block_flash: None,
             scroll_to_block: None,
             preview_drag: None,
-            dialog_rx: {
-                // replaced right below with matched pair
-                let (_, rx) = crossbeam_channel::unbounded();
-                rx
-            },
-            dialog_tx: {
-                let (tx, _) = crossbeam_channel::unbounded();
-                tx
-            },
+            stay_offline: false,
+            dialog_rx,
+            dialog_tx,
             dialog_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             saved: Label::default(),
             update: None,
@@ -495,9 +523,6 @@ impl App {
             screenshot_frames: 0,
             screenshot_taken: false,
         };
-        let (dialog_tx, dialog_rx) = crossbeam_channel::unbounded();
-        app.dialog_tx = dialog_tx;
-        app.dialog_rx = dialog_rx;
         // Restored label vs. its file on disk (missing/unreadable file = unsaved).
         if let Some(l) = app.p.doc_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()) {
             app.saved = l;
@@ -524,7 +549,6 @@ impl App {
         self.chain_pending = false;
         self.cutting = false;
         self.p.printer = Some(id);
-        self.p.auto_connect = true;
     }
 
     fn warn_dropped_jobs(&mut self) {
@@ -554,7 +578,7 @@ impl App {
         self.chain_pending = false;
         self.cutting = false;
         self.p.printer = None;
-        self.p.auto_connect = false;
+        self.stay_offline = true;
     }
 
     fn printer_list(&self) -> Vec<PrinterId> {
@@ -1157,12 +1181,21 @@ impl App {
         });
     }
 
-    fn pump_dialogs(&mut self) {
+    fn pump_dialogs(&mut self, ctx: &egui::Context) {
         let msgs: Vec<DialogRes> = self.dialog_rx.try_iter().collect();
         for res in msgs {
             match res {
                 DialogRes::PickData { path, add_field } => self.attach_data_path(path, add_field),
-                DialogRes::OpenLabel(path) => self.open_path(path),
+                DialogRes::OpenLabel(path) => self.open_path(ctx, path),
+                DialogRes::Replace { save_to, with } => {
+                    if let Some(p) = save_to {
+                        self.save_to(p);
+                    }
+                    // A failed save keeps the label.
+                    if self.p.label == self.saved {
+                        self.apply_replace(with);
+                    }
+                }
                 DialogRes::SaveLabel(path) => self.save_to(path),
                 DialogRes::ExportPng(path) => self.export_png_to(path),
                 DialogRes::PickImage { block, path } => {
@@ -1184,7 +1217,7 @@ impl App {
                 self.attach_data_path(path, false);
                 break;
             } else if matches!(ext.as_str(), "ptlabel" | "json") {
-                self.open_path(path);
+                self.open_path(ctx, path);
                 break;
             } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
                 self.p.label.blocks.push(Block::Image(ImageBlock { path: path.display().to_string(), ..Default::default() }));
@@ -1210,6 +1243,7 @@ impl App {
     // ---------------------------------------------------------------- spreadsheet
 
     fn reload_table(&mut self) {
+        self.table_view = TableView::default();
         let Some(src) = &self.p.label.data else {
             self.table = None;
             self.table_err = None;
@@ -1378,17 +1412,13 @@ impl App {
     /// Values for the preview: the clicked selected row (or first selected); with
     /// nothing selected, the clicked or first row as a sample.
     fn preview_vars(&self) -> Vars {
-        let mut sel = self.p.sel_rows.clone();
-        sel.sort_unstable();
+        let sel = &self.p.sel_rows;
         let (row, k) = match &self.table {
-            Some(t) if self.p.label.data.is_some() => {
-                if sel.is_empty() {
-                    (t.record(self.preview_row.unwrap_or(0)), 0)
-                } else {
-                    let k = self.preview_row.and_then(|r| sel.iter().position(|&s| s == r)).unwrap_or(0);
-                    (t.record(sel[k]), k)
-                }
-            }
+            Some(t) if self.p.label.data.is_some() => match self.preview_row.filter(|r| sel.contains(r)) {
+                // Position of the previewed row among the selected rows in sheet order.
+                Some(r) => (t.record(r), sel.iter().filter(|&&s| s < r).count()),
+                None => (t.record(sel.iter().copied().min().or(self.preview_row).unwrap_or(0)), 0),
+            },
             _ => (None, 0),
         };
         Pager::new(&self.p.label, &self.p.settings, row.into_iter().collect()).record_vars(k as u64)
@@ -1485,6 +1515,7 @@ impl App {
                         &mut self.last_click,
                         &mut self.table_drag,
                         &self.picked_fields,
+                        &mut self.table_view,
                         &self.dev.cfg,
                         table_max_h,
                         &mut tbl_act,
@@ -1607,35 +1638,76 @@ impl App {
         }
     }
 
-    /// Before the label is replaced (New/Open): offer to save unsaved changes. False = cancel.
-    fn confirm_discard(&mut self) -> bool {
+    /// Replace the label (New/Open). With unsaved changes, offer to save first: the prompt runs
+    /// off the UI frame like every native dialog (see `spawn_dialog`) and its answer comes back
+    /// as `DialogRes::Replace`.
+    fn replace_label(&mut self, ctx: &egui::Context, with: Replace) {
         if self.p.label == self.saved {
-            return true;
+            return self.apply_replace(with);
         }
-        let save = "Save".to_string();
-        let r = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Unsaved changes")
-            .set_description("Save the current label before replacing it?")
-            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.clone(), "Don't Save".into(), "Cancel".into()))
-            .show();
-        match r {
-            rfd::MessageDialogResult::Custom(c) if c == save => {
-                let path = match &self.p.doc_path {
-                    Some(p) => Some(std::path::PathBuf::from(p)),
+        let doc = self.p.doc_path.as_ref().map(std::path::PathBuf::from);
+        self.spawn_dialog(ctx, move || {
+            let save = "Save".to_string();
+            let r = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Unsaved changes")
+                .set_description("Save the current label before replacing it?")
+                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.clone(), "Don't Save".into(), "Cancel".into()))
+                .show();
+            let save_to = match r {
+                rfd::MessageDialogResult::Custom(c) if c == save => Some(match doc {
+                    Some(p) => p,
                     None => rfd::FileDialog::new()
                         .add_filter("Label", &["ptlabel", "json"])
                         .set_file_name("label.ptlabel")
-                        .save_file(),
-                };
-                if let Some(p) = path {
-                    self.save_to(p);
-                }
-                self.p.label == self.saved // cancelled or failed save keeps the label
+                        .save_file()?,
+                }),
+                rfd::MessageDialogResult::Custom(c) if c == "Don't Save" => None,
+                _ => return None,
+            };
+            Some(DialogRes::Replace { save_to, with })
+        });
+    }
+
+    fn apply_replace(&mut self, with: Replace) {
+        match with {
+            Replace::New => {
+                self.p.label = Label::default();
+                self.saved = Label::default();
+                self.p.doc_path = None;
+                self.reset_doc_state();
             }
-            rfd::MessageDialogResult::Custom(c) => c == "Don't Save",
-            _ => false,
+            Replace::Open(path, l) => {
+                let name = path.display().to_string();
+                self.saved = (*l).clone();
+                self.p.label = *l;
+                self.p.doc_path = Some(name.clone());
+                self.reset_doc_state();
+                self.add_recent(&name);
+                self.info(format!("Opened {name}"));
+            }
         }
+    }
+
+    /// Forget all UI state tied to the previous label (after `p.label` was replaced).
+    fn reset_doc_state(&mut self) {
+        self.p.sel_rows.clear();
+        self.sel_rows_auto = true;
+        self.preview_row = None;
+        self.last_click = None;
+        self.table_drag = None;
+        self.table_filter.clear();
+        self.picked_fields.clear();
+        self.collapsed.clear();
+        self.data_collapsed = false;
+        self.selected_block = None;
+        self.active_text_block = None;
+        self.spell_target = None;
+        self.block_flash = None;
+        self.scroll_to_block = None;
+        self.preview_drag = None;
+        self.reload_table();
+        self.history = History::new(self.p.label.clone());
     }
 
     fn open(&mut self, ctx: &egui::Context) {
@@ -1647,32 +1719,12 @@ impl App {
         });
     }
 
-    fn open_path(&mut self, path: std::path::PathBuf) {
+    fn open_path(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         match std::fs::read_to_string(&path)
             .map_err(anyhow::Error::from)
             .and_then(|s| serde_json::from_str::<Label>(&s).map_err(Into::into))
         {
-            Ok(l) => {
-                if !self.confirm_discard() {
-                    return;
-                }
-                self.saved = l.clone();
-                self.p.label = l;
-                self.p.sel_rows.clear();
-                self.preview_row = None;
-                self.last_click = None;
-                self.collapsed.clear();
-                self.data_collapsed = false;
-                self.selected_block = None;
-                self.block_flash = None;
-                self.scroll_to_block = None;
-                self.preview_drag = None;
-                self.reload_table();
-                self.p.doc_path = Some(path.display().to_string());
-                self.history = History::new(self.p.label.clone());
-                self.add_recent(&path.display().to_string());
-                self.info(format!("Opened {}", path.display()));
-            }
+            Ok(l) => self.replace_label(ctx, Replace::Open(path, Box::new(l))),
             Err(e) => self.error(format!("Open failed: {e}")),
         }
     }
@@ -1781,6 +1833,11 @@ impl App {
         serde_json::to_string(opts).unwrap_or_default().hash(&mut h);
         format!("{tape:?}").hash(&mut h);
         vars.hash(&mut h);
+        for b in &self.p.label.blocks {
+            if let Block::Image(im) = b {
+                data::mtime(&im.path).hash(&mut h); // an edited image file re-renders
+            }
+        }
         if self.p.label.uses("date") || self.p.label.uses("time") {
             chrono::Local::now().format("%Y%m%d%H%M").to_string().hash(&mut h);
         }
@@ -2237,11 +2294,8 @@ impl App {
                 && let Some(t) = &self.table
             {
                 let by_columns = self.p.label.data.as_ref().is_some_and(|d| d.by_columns);
-                let f = self.table_filter.to_lowercase();
                 let mut nav_rows: Vec<usize> = if self.p.sel_rows.is_empty() {
-                    (0..t.rows.len())
-                        .filter(|&i| f.is_empty() || t.rows[i].iter().any(|c| c.to_lowercase().contains(&f)))
-                        .collect()
+                    self.table_view.rows(t, &self.table_filter).to_vec()
                 } else {
                     self.p.sel_rows.clone()
                 };
@@ -2736,7 +2790,7 @@ impl App {
         let filter = &mut self.font_filter;
         let speller = &mut self.speller;
         let target = &mut self.spell_target;
-        let headers: Vec<String> = self.table.as_ref().map(|t| t.headers.to_vec()).unwrap_or_default();
+        let headers: Arc<Vec<String>> = self.table.as_ref().map(|t| t.headers.clone()).unwrap_or_default();
         let rows_drive = self.p.label.data.is_some();
         let by_columns = self.p.label.data.as_ref().is_some_and(|d| d.by_columns);
         let seq_count = self.p.label.sequences().count();
@@ -3054,7 +3108,7 @@ impl App {
             MenuCmd::Redo => self.undo(false),
             MenuCmd::OpenRecent => {
                 if let Some(p) = crate::menu::take_recent() {
-                    self.open_path(p.into());
+                    self.open_path(ctx, p.into());
                 }
                 self.refresh_recent();
             }
@@ -3062,25 +3116,7 @@ impl App {
                 self.p.recent.clear();
                 self.refresh_recent();
             }
-            MenuCmd::New => {
-                if !self.confirm_discard() {
-                    return;
-                }
-                self.p.label = Label::default();
-                self.saved = Label::default();
-                self.p.doc_path = None;
-                self.p.sel_rows.clear();
-                self.preview_row = None;
-                self.last_click = None;
-                self.collapsed.clear();
-                self.data_collapsed = false;
-                self.selected_block = None;
-                self.block_flash = None;
-                self.scroll_to_block = None;
-                self.preview_drag = None;
-                self.reload_table();
-                self.history = History::new(self.p.label.clone());
-            }
+            MenuCmd::New => self.replace_label(ctx, Replace::New),
             MenuCmd::Open => self.open(ctx),
             MenuCmd::Save => self.save(ctx, false),
             MenuCmd::SaveAs => self.save(ctx, true),
@@ -3166,7 +3202,7 @@ impl App {
             });
         });
         if let Some(path) = open_recent {
-            self.open_path(path.into());
+            self.open_path(ctx, path.into());
             self.refresh_recent();
         }
         if let Some(c) = cmd {
@@ -3903,7 +3939,6 @@ fn sequence_editor(
     }
 }
 
-/// Spreadsheet rows or columns: click toggles, ⇧-click selects a range; virtualised for big sheets.
 /// Collapse multi-line cell text onto a single readable line for table display.
 fn cell_one_line(s: &str) -> String {
     let mut out = String::new();
@@ -3929,16 +3964,15 @@ fn table_ui(
     last: &mut Option<usize>,
     drag: &mut Option<bool>,
     picked_fields: &[String],
+    view: &mut TableView,
     cfg: &UiConfig,
     table_max_h: f32,
     act: &mut TableAction,
 ) {
     use egui::{Align2, Rect, Sense, pos2, vec2};
     let (unit, units) = if by_columns { ("column", "columns") } else { ("row", "rows") };
-    let f = filter.to_lowercase();
-    let visible: Vec<usize> = (0..t.rows.len())
-        .filter(|&i| f.is_empty() || t.rows[i].iter().any(|c| c.to_lowercase().contains(&f)))
-        .collect();
+    let visible = view.rows(t, filter);
+    let visible: &[usize] = &visible;
 
     // Stop drag-painting as soon as the primary mouse button is released.
     if !ui.input(|i| i.pointer.primary_down()) {
@@ -3946,7 +3980,7 @@ fn table_ui(
     }
 
     // Determine the sequence of rows for the preview stepper (selected rows, else visible rows).
-    let mut nav_rows: Vec<usize> = if sel.is_empty() { visible.clone() } else { sel.clone() };
+    let mut nav_rows: Vec<usize> = if sel.is_empty() { visible.to_vec() } else { sel.clone() };
     nav_rows.sort_unstable();
     nav_rows.dedup();
     let cur_nav_pos = preview_row
@@ -3996,24 +4030,36 @@ fn table_ui(
 
     let font = FontId::proportional(cfg.table_font_size);
     let hdr_font = FontId::proportional((cfg.table_font_size - 0.5).max(10.0));
-    // Measure each column from header + first 200 rows (using full single-line representation).
-    let widths: Vec<f32> = (0..t.headers.len())
-        .map(|c| {
-            let mut max_w = ui
-                .painter()
-                .layout_no_wrap(format!("9 · {}", t.headers[c]), hdr_font.clone(), Color32::WHITE)
-                .size()
-                .x;
-            for r in t.rows.iter().take(200) {
-                let s = cell_one_line(&r[c]);
-                let w = ui.painter().layout_no_wrap(s, font.clone(), Color32::WHITE).size().x;
-                if w > max_w {
-                    max_w = w;
+    // Measure each column from header + first 200 rows (using full single-line representation),
+    // once per table and style.
+    let style = [
+        cfg.table_font_size,
+        cfg.table_cell_pad,
+        cfg.table_min_col_width,
+        cfg.table_max_col_width,
+        ui.pixels_per_point(),
+    ];
+    if view.widths.as_ref().is_none_or(|(k, _)| *k != style) {
+        let w = (0..t.headers.len())
+            .map(|c| {
+                let mut max_w = ui
+                    .painter()
+                    .layout_no_wrap(format!("9 · {}", t.headers[c]), hdr_font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                for r in t.rows.iter().take(200) {
+                    let s = cell_one_line(&r[c]);
+                    let w = ui.painter().layout_no_wrap(s, font.clone(), Color32::WHITE).size().x;
+                    if w > max_w {
+                        max_w = w;
+                    }
                 }
-            }
-            (max_w + cfg.table_cell_pad * 2.0 + 6.0).clamp(cfg.table_min_col_width, cfg.table_max_col_width)
-        })
-        .collect();
+                (max_w + cfg.table_cell_pad * 2.0 + 6.0).min(cfg.table_max_col_width).max(cfg.table_min_col_width)
+            })
+            .collect();
+        view.widths = Some((style, Arc::new(w)));
+    }
+    let widths: Arc<Vec<f32>> = view.widths.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
     let (chk_w, num_w, row_h, hdr_h) = (30.0, 42.0, cfg.table_row_height, cfg.table_header_height);
     let table_needs_vscroll = (visible.len() as f32 * row_h) > table_max_h;
     let scroll_w = if table_needs_vscroll { ui.spacing().scroll.allocated_width() } else { 0.0 };
@@ -4158,7 +4204,7 @@ fn table_ui(
                 for vi in range {
                     let ri = visible[vi];
                     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
-                    let on = sel.contains(&ri);
+                    let on = sel_set.contains(&ri);
                     let is_pv = active_preview_row == Some(ri);
                     let p = ui.painter();
                     if on {
@@ -4215,7 +4261,7 @@ fn table_ui(
                         let text = cell_one_line(v);
                         let col = if inherited { merged_col } else { base_col };
                         let pad = cfg.table_cell_pad + if inherited { 3.0 } else { 0.0 };
-                        let galley = p.layout_no_wrap(text.clone(), font.clone(), col);
+                        let galley = p.layout_no_wrap(text, font.clone(), col);
                         let clipped = galley.size().x > (widths[c] - pad - 6.0);
                         p.with_clip_rect(cell.shrink2(vec2(4.0, 0.0)))
                             .galley(pos2(x + pad, rect.center().y - galley.size().y / 2.0), galley, col);
@@ -4231,7 +4277,7 @@ fn table_ui(
                     // Pointer press starts click/shift-range OR drag-painting!
                     if primary_pressed && pointer_pos.is_some_and(|pt| rect.contains(pt)) {
                         if shift {
-                            click_row(sel, &visible, last, vi, true);
+                            click_row(sel, visible, last, vi, true);
                         } else {
                             let target_state = !on;
                             if target_state {
@@ -4370,18 +4416,10 @@ fn table_ui(
         }
     }
 
-    #[cfg(target_os = "macos")]
+    let shift = if cfg!(target_os = "macos") { "⇧" } else { "Shift" };
     ui.label(
         RichText::new(format!(
-            "Tip: drag across {units} to paint selection · ⇧-click for range · right-click any cell to select a group"
-        ))
-        .small()
-        .weak(),
-    );
-    #[cfg(not(target_os = "macos"))]
-    ui.label(
-        RichText::new(format!(
-            "Tip: drag across {units} to paint selection · Shift-click for range · right-click any cell to select a group"
+            "Tip: drag across {units} to paint selection · {shift}-click for range · right-click any cell to select a group"
         ))
         .small()
         .weak(),
@@ -4404,12 +4442,16 @@ fn non_empty_rows_for_fields(t: &Table, fields: &[String], filter: &str) -> Vec<
     if cols.is_empty() {
         return Vec::new();
     }
+    let mut rows = filtered_rows(t, filter);
+    rows.retain(|&ri| cols.iter().any(|&c| t.rows[ri].get(c).is_some_and(|v| !v.trim().is_empty())));
+    rows
+}
+
+/// Sheet rows with a cell containing `filter` (case-insensitive); all rows for an empty filter.
+fn filtered_rows(t: &Table, filter: &str) -> Vec<usize> {
     let f = filter.to_lowercase();
     (0..t.rows.len())
-        .filter(|&ri| {
-            (f.is_empty() || t.rows[ri].iter().any(|c| c.to_lowercase().contains(&f)))
-                && cols.iter().any(|&c| t.rows[ri].get(c).is_some_and(|v| !v.trim().is_empty()))
-        })
+        .filter(|&i| f.is_empty() || t.rows[i].iter().any(|c| c.to_lowercase().contains(&f)))
         .collect()
 }
 
@@ -4678,11 +4720,11 @@ impl eframe::App for App {
             ctx.set_theme(pref);
         }
         self.pump();
-        self.pump_dialogs();
+        self.pump_dialogs(&ctx);
         self.handle_dropped_files(&ctx);
         self.updates(&ctx);
         self.check_update(&ctx);
-        if self.handle.is_none() && self.p.auto_connect && self.p.printer.is_none() {
+        if self.handle.is_none() && self.p.auto_connect && !self.stay_offline && self.p.printer.is_none() {
             let first = self.discovered.lock().unwrap().first().cloned();
             if let Some(id) = first {
                 self.connect(id);
@@ -4742,14 +4784,12 @@ impl eframe::App for App {
                     self.blocks_ui(&ctx, ui);
                 });
         });
+        #[cfg(feature = "dev")]
         if self.dev.cfg.preview_update_modal {
-            #[cfg(feature = "dev")]
-            {
-                if self.update.is_none() {
-                    self.update = Some(crate::update::Release::dev_preview());
-                }
-                self.update_modal = true;
+            if self.update.is_none() {
+                self.update = Some(crate::update::Release::dev_preview());
             }
+            self.update_modal = true;
         }
         if self.settings_modal {
             self.settings_dialog(&ctx);
